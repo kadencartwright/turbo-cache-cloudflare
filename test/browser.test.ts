@@ -193,7 +193,15 @@ describe("admin UI", () => {
         const row = page.locator('[data-user="invited@example.com"]');
         await row.getByText("Invited Person").waitFor();
         await row.getByText("No passkey").waitFor();
+
+        // Assign them teams: it shows on their row and says when it takes effect.
+        await row.locator("[data-teams]").getByText("All teams").waitFor();
+        await row.getByRole("button", { name: "Teams" }).click();
+        await row.getByLabel("Teams Invited Person may use").fill("web, docs");
         await shot(page, "6-users");
+        await row.getByRole("button", { name: "Save teams" }).click();
+        await page.getByText("They may now use only: web, docs.").waitFor();
+        await row.locator("[data-teams]").getByText("docs", { exact: true }).waitFor();
 
         // The audit log shows the invitation, as a sentence.
         await page.locator('[data-nav="audit"]').click();
@@ -213,6 +221,7 @@ describe("admin UI", () => {
         await invited.getByRole("button", { name: /Skip for now/ }).click();
         await invited.getByRole("heading", { name: "My tokens" }).waitFor();
         await invited.getByText("Invited Person").first().waitFor();
+        await invited.getByText("You may use: web, docs.").waitFor();
         expect(await invited.locator('[data-nav="users"]').count()).toBe(0);
         expect(await invited.locator('[data-nav="audit"]').count()).toBe(0);
 

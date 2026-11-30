@@ -28,6 +28,7 @@ import * as Db from "./db.ts";
 import * as Email from "./email.ts";
 import { fail } from "./http.ts";
 import { Artifacts, Database, SetupToken } from "./resources.ts";
+import * as Scopes from "./scopes.ts";
 import * as Tokens from "./tokens.ts";
 
 /** How turbo uploads: through the Worker, or straight to R2 with a presigned URL. */
@@ -96,13 +97,14 @@ export default class TurboCache extends Cloudflare.Worker<TurboCache>()(
       uploads === "presigned" ? yield* Cloudflare.R2.PresignPutObject(Artifacts) : undefined;
     const db = yield* Db.make;
     const tokens = Tokens.make(db);
+    const scopes = Scopes.make(db);
     const auth = yield* Auth.make;
     const email = yield* Email.make;
     const setupToken = yield* (yield* SetupToken).text;
     const ownUrl = yield* Cloudflare.Worker.URL;
 
     const cache = Cache.make({ bucket, presignPut, tokens });
-    const api = Api.make({ db, auth, tokens, email, setupToken, adminEmail });
+    const api = Api.make({ db, auth, tokens, scopes, email, setupToken, adminEmail });
 
     return {
       fetch: Effect.gen(function* () {

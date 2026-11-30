@@ -10,6 +10,7 @@ browser ─────────────────▶ everything else  
 
 - Artifacts are streamed between turbo and R2, never buffered in the Worker.
 - Every cache token belongs to a user, allows reading or writing, can be limited to teams, can expire, and can be revoked on its own.
+- Administrators can assign each user the teams they may use; their tokens then work for those teams only.
 - Users have one of three roles, are invited by an administrator, and can be disabled or deleted.
 - Sign-in is by passkey or magic link. There are no passwords and no self-service sign-up.
 - Turbo's artifact signatures are stored and returned, so `remoteCache.signature` works.
@@ -86,7 +87,14 @@ and set the same `TURBO_REMOTE_CACHE_SIGNATURE_KEY` on every client that should 
 - **Lock-out protection:** administrators cannot change their own role, disable themselves or delete themselves, so there is always at least one.
 - **Audit log:** invitations, role changes, disabling, deleting, token creation and revocation, and use of the setup link are recorded with who did them.
 
-Team names (`TURBO_TEAM`) only separate artifacts in the bucket. A token works for every team unless it was created with a list of teams.
+### Teams
+
+A team name (`TURBO_TEAM`) separates artifacts in the bucket: builds that share a name share a cache. Teams are not created anywhere; any name works. Access to them is limited in two places:
+
+- **Per user.** An administrator can assign a user a list of teams, when inviting them or later with the **Teams** button on their row. Every token of theirs then works only for those teams. A user with no list may use every team.
+- **Per token.** A token can be limited to some of its owner's teams, never to more.
+
+Both are checked on every cache request, so changing a user's teams applies to all their existing tokens on the next request. A request for a team that is not allowed gets a 403.
 
 ## Sign-in
 
@@ -212,10 +220,10 @@ The source is laid out by concern:
 | `src/worker.ts` | The Worker: routing between cache, API and UI |
 | `src/cache.ts`, `src/protocol.ts` | The cache protocol |
 | `src/auth.ts` | Passkeys, magic links and users, on Better Auth |
-| `src/tokens.ts`, `src/roles.ts` | Cache tokens and what each role allows |
+| `src/tokens.ts`, `src/roles.ts`, `src/scopes.ts` | Cache tokens, what each role allows, and the teams assigned to users |
 | `src/api.ts` | The admin API |
 | `src/resources.ts` | The bucket, database and setup token |
-| `migrations/` | The tokens and audit tables |
+| `migrations/` | The tokens, audit and user-teams tables |
 | `ui/` | The admin UI, a Foldkit app |
 
 ## What is verified

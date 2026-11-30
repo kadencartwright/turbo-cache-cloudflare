@@ -77,8 +77,12 @@ export const make = ({ bucket, presignPut, tokens }: CacheDependencies) => {
 
       const team = Protocol.team(url.searchParams);
       if (team === undefined) return fail(400, "bad_request", "Invalid team.");
+      // The token's own limit and its owner's must both allow the team.
       if (token.teams !== null && !token.teams.includes(team)) {
         return fail(403, "forbidden", `This token is not valid for team "${team}".`);
+      }
+      if (token.ownerTeams !== null && !token.ownerTeams.includes(team)) {
+        return fail(403, "forbidden", `This token's owner may not use team "${team}".`);
       }
 
       if (route.kind === "query") {

@@ -1,7 +1,7 @@
 /**
  * Cache tokens: what turbo sends as `TURBO_TOKEN`. Each belongs to a user,
- * allows reading or writing, may be limited to some teams, and can expire or
- * be revoked. Only a token's SHA-256 is stored; the token itself is shown
+ * allows reading or writing, may be limited to some of its owner's teams, and
+ * can expire or be revoked. Only a token's SHA-256 is stored; the token itself is shown
  * once, when it is created.
  */
 import * as Effect from "effect/Effect";
@@ -170,8 +170,9 @@ export const make = (db: Db) => {
         last_used_at: number | null;
         role: string | null;
         banned: number | null;
+        user_teams: string | null;
       }>(
-        "SELECT t.id, t.access, t.teams, t.expires_at, t.last_used_at, u.role, u.banned FROM tokens t JOIN user u ON u.id = t.user_id WHERE t.hash = ? AND t.revoked_at IS NULL",
+        "SELECT t.id, t.access, t.teams, t.expires_at, t.last_used_at, u.role, u.banned, s.teams AS user_teams FROM tokens t JOIN user u ON u.id = t.user_id LEFT JOIN user_teams s ON s.user_id = t.user_id WHERE t.hash = ? AND t.revoked_at IS NULL",
         yield* sha256Hex(secret),
       );
       if (row === null) return undefined;
@@ -182,7 +183,14 @@ export const make = (db: Db) => {
       if (row.last_used_at === null || now - row.last_used_at > LAST_USED_RESOLUTION_MS) {
         yield* db.run("UPDATE tokens SET last_used_at = ? WHERE id = ?", now, row.id);
       }
-      return { id: row.id, access, teams: row.teams === null ? null : row.teams.split(",") };
+      return {
+        id: row.id,
+        access,
+        /** Teams the token is limited to, or `null`. */
+        teams: row.teams === null ? null : row.teams.split(","),
+        /** Teams its owner is limited to, or `null`. Both must allow a request. */
+        ownerTeams: row.user_teams === null ? null : row.user_teams.split(","),
+      };
     });
 
   return { create, listForUser, listAll, find, revoke, revokeAllForUser, countsByUser, verify };

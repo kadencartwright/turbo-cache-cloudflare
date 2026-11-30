@@ -214,7 +214,14 @@ const summary = (tokens: ReadonlyArray<Api.Token>) => {
   ].join(" · ");
 };
 
-const tokenRow = (h: H, token: Api.Token, withOwner: boolean): Html =>
+const teamTags = (h: H, teams: ReadonlyArray<string>): ReadonlyArray<Html | string> =>
+  teams.flatMap((team) => [h.span([h.Class("team-tag")], [team]), " "]);
+
+/**
+ * `ownerTeams` are the teams the token's owner is limited to, when the view
+ * knows them (it does for one's own tokens).
+ */
+const tokenRow = (h: H, token: Api.Token, withOwner: boolean, ownerTeams: ReadonlyArray<string> | null): Html =>
   h.li(
     [h.Class(isLive(token) ? "ledger-row" : "ledger-row dimmed"), h.DataAttribute("token", token.name)],
     [
@@ -236,9 +243,13 @@ const tokenRow = (h: H, token: Api.Token, withOwner: boolean): Html =>
               ...(withOwner ? [h.span([], ["Owner: ", h.span([h.Class("mono")], [token.userEmail ?? "deleted user"])])] : []),
               h.span(
                 [],
-                token.teams === null
-                  ? ["Teams: ", h.strong([], ["All teams"])]
-                  : ["Teams: ", ...token.teams.flatMap((team) => [h.span([h.Class("team-tag")], [team]), " "])],
+                token.teams !== null
+                  ? ["Teams: ", ...teamTags(h, token.teams)]
+                  : withOwner
+                    ? ["Teams: ", h.strong([], ["All its owner may use"])]
+                    : ownerTeams === null
+                      ? ["Teams: ", h.strong([], ["All teams"])]
+                      : ["Teams: all of yours ", ...teamTags(h, ownerTeams)],
               ),
               h.span([], [ago(token.lastUsedAt)]),
               h.span([], [token.expiresAt === null ? "Never expires" : `${token.expiresAt <= Date.now() ? "Expired" : "Expires"} ${date(token.expiresAt)}`]),
@@ -266,10 +277,16 @@ const tokenRow = (h: H, token: Api.Token, withOwner: boolean): Html =>
     ],
   );
 
-const tokenList = (h: H, tokens: ReadonlyArray<Api.Token>, withOwner: boolean, empty: string): Html =>
+const tokenList = (
+  h: H,
+  tokens: ReadonlyArray<Api.Token>,
+  withOwner: boolean,
+  empty: string,
+  ownerTeams: ReadonlyArray<string> | null = null,
+): Html =>
   tokens.length === 0
     ? h.p([h.Class("empty")], [empty])
-    : h.ul([h.Class("ledger-list")], sorted(tokens).map((token) => tokenRow(h, token, withOwner)));
+    : h.ul([h.Class("ledger-list")], sorted(tokens).map((token) => tokenRow(h, token, withOwner, ownerTeams)));
 
 const tokensView = (model: Model, me: Api.User, h: H): Html =>
   h.div(
@@ -349,11 +366,13 @@ const tokensView = (model: Model, me: Api.User, h: H): Html =>
                       h.Id("token-teams"),
                       h.Type("text"),
                       h.Class("mono"),
-                      h.Placeholder("Leave blank for all teams"),
+                      h.Placeholder(me.teams === null ? "Leave blank for all teams" : "Leave blank for all of yours"),
                       h.Value(model.tokenTeams),
                       h.OnInput((value) => Message.ChangedTokenTeams({ value })),
                     ]),
-                    "Comma-separated TURBO_TEAM names. Blank allows all teams.",
+                    me.teams === null
+                      ? "Comma-separated TURBO_TEAM names. Blank allows all teams."
+                      : `You may use: ${me.teams.join(", ")}. Blank allows all of these.`,
                   ),
                 ],
               ),
@@ -375,7 +394,7 @@ const tokensView = (model: Model, me: Api.User, h: H): Html =>
             [h.Class("card-header")],
             [h.h2([h.Class("h-plain")], ["Your tokens"]), h.span([h.Class("muted small")], [model.tokens.length === 0 ? "" : summary(model.tokens)])],
           ),
-          tokenList(h, model.tokens, false, "You have no tokens yet. Create one above."),
+          tokenList(h, model.tokens, false, "You have no tokens yet. Create one above.", me.teams),
         ],
       ),
     ],
@@ -540,8 +559,9 @@ const linkCard = (shown: Reveal, h: H): Html =>
     ],
   );
 
-const userRow = (me: Api.User, user: Api.ListedUser, h: H): Html => {
+const userRow = (model: Model, me: Api.User, user: Api.ListedUser, h: H): Html => {
   const self = user.id === me.id;
+  const editing = model.editTeams !== null && model.editTeams.id === user.id ? model.editTeams : undefined;
   return h.li(
     [h.Class(user.disabled ? "ledger-row dimmed" : "ledger-row"), h.DataAttribute("user", user.email)],
     [
@@ -564,18 +584,59 @@ const userRow = (me: Api.User, user: Api.ListedUser, h: H): Html => {
               h.span([h.Class("mono")], [user.email]),
               h.span([], [plural(user.passkeys, "passkey")]),
               h.span([], [user.disabled ? `${plural(user.tokens, "token")} suspended` : plural(user.tokens, "active token")]),
+              h.span(
+                [h.DataAttribute("teams", "")],
+                user.teams === null ? ["Teams: ", h.strong([], ["All teams"])] : ["Teams: ", ...teamTags(h, user.teams)],
+              ),
             ],
           ),
+          ...(editing === undefined
+            ? []
+            : [
+                h.form(
+                  [h.Class("team-editor"), h.OnSubmit(Message.SubmittedEditTeams())],
+                  [
+                    field(
+                      h,
+                      `teams-${user.id}`,
+                      [`Teams ${user.name} may use`],
+                      h.input([
+                        h.Id(`teams-${user.id}`),
+                        h.Type("text"),
+                        h.Class("mono"),
+                        h.Placeholder("Leave blank for all teams"),
+                        h.Value(editing.text),
+                        h.OnInput((value) => Message.ChangedEditTeams({ value })),
+                      ]),
+                      "Comma-separated team names. Takes effect on their tokens' next request. Blank allows every team.",
+                    ),
+                    h.div(
+                      [h.Class("row mt-8")],
+                      [
+                        h.button([h.Class("btn btn-sm btn-primary"), h.Type("submit")], ["Save teams"]),
+                        h.button([h.Class("btn btn-sm"), h.Type("button"), h.OnClick(Message.CancelledEditTeams())], ["Cancel"]),
+                      ],
+                    ),
+                  ],
+                ),
+              ]),
         ],
       ),
       h.div(
         [h.Class("row-actions")],
         self
-          ? [h.span([h.Class("faint smaller")], ["You cannot change your own role, disable or delete yourself"])]
+          ? [
+              h.button([h.Class("btn btn-sm"), h.Type("button"), h.OnClick(Message.ClickedEditTeams({ id: user.id }))], ["Teams"]),
+              h.span([h.Class("faint smaller")], ["You cannot change your own role, disable or delete yourself"]),
+            ]
           : [
               h.select(
                 [h.Class("select-inline"), h.AriaLabel(`Role for ${user.name}`), h.OnChange((value) => Message.ChangedUserRole({ id: user.id, value }))],
                 roleOptions.map(([role, text]) => h.option([h.Value(role), h.Selected(user.role === role)], [text])),
+              ),
+              h.button(
+                [h.Class("btn btn-sm"), h.Type("button"), h.Title("Choose which teams they may use the cache for"), h.OnClick(Message.ClickedEditTeams({ id: user.id }))],
+                ["Teams"],
               ),
               h.button(
                 [h.Class("btn btn-sm"), h.Type("button"), h.Disabled(user.disabled), h.OnClick(Message.ClickedNewLink({ id: user.id, email: user.email }))],
@@ -643,6 +704,25 @@ const usersView = (model: Model, me: Api.User, h: H): Html => {
                     [h.Class("field form-full")],
                     [h.span([h.Class("field-label")], ["Role"]), radios(h, "invite-role", model.inviteRole, roleOptions, (value) => Message.ChangedInviteRole({ value }))],
                   ),
+                  h.div(
+                    [h.Class("form-full")],
+                    [
+                      field(
+                        h,
+                        "invite-teams",
+                        ["Teams they may use ", h.span([h.Class("faint")], ["(optional)"])],
+                        h.input([
+                          h.Id("invite-teams"),
+                          h.Type("text"),
+                          h.Class("mono"),
+                          h.Placeholder("Leave blank for all teams"),
+                          h.Value(model.inviteTeams),
+                          h.OnInput((value) => Message.ChangedInviteTeams({ value })),
+                        ]),
+                        "Comma-separated TURBO_TEAM names. Their tokens will only work for these. You can change it later.",
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ],
@@ -675,7 +755,7 @@ const usersView = (model: Model, me: Api.User, h: H): Html => {
           ),
           model.users.length === 0
             ? h.p([h.Class("empty")], ["Loading…"])
-            : h.ul([h.Class("ledger-list")], model.users.map((user) => userRow(me, user, h))),
+            : h.ul([h.Class("ledger-list")], model.users.map((user) => userRow(model, me, user, h))),
         ],
       ),
     ],
@@ -769,7 +849,7 @@ const describe = (event: Api.AuditEvent, h: H): ReadonlyArray<Html | string> => 
     case "token.revoked":
       return [who, " revoked token ", mono(detail.name)];
     case "user.invited":
-      return [who, " invited ", mono(detail.email), ` as ${text(detail.role)}`];
+      return [who, " invited ", mono(detail.email), ` as ${text(detail.role)}`, ...(detail.teams === undefined ? [] : [` for teams ${text(detail.teams)}`])];
     case "user.updated":
       return [
         who,
@@ -779,6 +859,7 @@ const describe = (event: Api.AuditEvent, h: H): ReadonlyArray<Html | string> => 
         [
           ...(detail.role === undefined ? [] : [`role to ${text(detail.role)}`]),
           ...(detail.disabled === undefined ? [] : [detail.disabled === true ? "disabled" : "enabled"]),
+          ...(detail.teams === undefined ? [] : [`teams to ${text(detail.teams)}`]),
           ...(detail.name === undefined ? [] : [`name to ${text(detail.name)}`]),
         ].join(", "),
       ];
@@ -889,7 +970,19 @@ const accountView = (model: Model, me: Api.User, h: H): Html =>
                   ),
                   h.div(
                     [h.Class("field")],
-                    [h.span([h.Class("field-label")], ["Email & role"]), h.div([h.Class("plain-value")], [h.span([h.Class("mono")], [me.email]), " · ", badge(h, roleName[me.role])])],
+                    [
+                      h.span([h.Class("field-label")], ["Email, role & teams"]),
+                      h.div(
+                        [h.Class("plain-value")],
+                        [
+                          h.span([h.Class("mono")], [me.email]),
+                          " · ",
+                          badge(h, roleName[me.role]),
+                          " · ",
+                          ...(me.teams === null ? ["All teams"] : teamTags(h, me.teams)),
+                        ],
+                      ),
+                    ],
                   ),
                 ],
               ),

@@ -187,7 +187,6 @@ describe("tokens", () => {
       for (const body of [
         { access: "write" },
         { name: "x", access: "admin" },
-        { name: "x", access: "read", teams: [] },
         { name: "x", access: "read", teams: ["a/b"] },
         { name: "x", access: "read", expiresInDays: 0 },
         { name: "x", access: "read", expiresInDays: 1.5 },
@@ -448,6 +447,104 @@ describe("audit log", () => {
       expect(events.some((e) => e.action === "setup.used")).toBe(true);
       expect(events.some((e) => e.action === "setup.refused")).toBe(true);
       expect(JSON.stringify(events)).not.toMatch(/tcc_[0-9a-f]{48}/);
+    }),
+  );
+});
+
+describe("teams assigned to users", () => {
+  const put = (url: string, token: string, team: string) =>
+    call(url, "PUT", artifact, { token, team, body: payload(8) });
+
+  test(
+    "limits every token of a user to the teams they were assigned",
+    Effect.gen(function* () {
+      const { url, setupUrl } = yield* stack;
+      // An earlier test ended the first administrator's session, so sign in afresh.
+      const admin = yield* Harness.setup(url, setupUrl);
+      const response = yield* api(admin, "POST", "/api/users", {
+        email: "scoped@example.com",
+        role: "writer",
+        teams: ["web", "docs"],
+      });
+      const body = yield* jsonOf<UserBody & { user: { teams: string[] | null } }>(response);
+      expect(body.user.teams).toEqual(["web", "docs"]);
+      const session = yield* signIn(url, body.link!);
+      expect(yield* jsonOf(yield* api(session, "GET", "/api/me"))).toMatchObject({
+        user: { teams: ["web", "docs"] },
+      });
+
+      // A token with no limit of its own still only works for the owner's teams.
+      const open = yield* createToken(session, { name: "open", access: "write" });
+      expect(status(yield* put(url, open.secret, "web"))).toBe(202);
+      expect(status(yield* put(url, open.secret, "docs"))).toBe(202);
+      expect(status(yield* put(url, open.secret, "mobile"))).toBe(403);
+      expect(status(yield* call(url, "GET", artifact, { token: open.secret }))).toBe(403);
+
+      // A token can be narrower than its owner, never wider.
+      const narrow = yield* createToken(session, { name: "narrow", access: "write", teams: ["web"] });
+      expect(status(yield* put(url, narrow.secret, "web"))).toBe(202);
+      expect(status(yield* put(url, narrow.secret, "docs"))).toBe(403);
+      const wide = yield* api(session, "POST", "/api/tokens", {
+        name: "wide",
+        access: "write",
+        teams: ["web", "mobile"],
+      });
+      expect(wide.status).toBe(403);
+    }),
+  );
+
+  test(
+    "applies a change of teams to existing tokens at once",
+    Effect.gen(function* () {
+      const { url, setupUrl } = yield* stack;
+      // An earlier test ended the first administrator's session, so sign in afresh.
+      const admin = yield* Harness.setup(url, setupUrl);
+      const user = yield* invite(admin, "rescoped@example.com", "writer");
+      const { secret } = yield* createToken(user.session, { name: "t", access: "write" });
+      expect(status(yield* put(url, secret, "anything"))).toBe(202);
+
+      const limited = yield* api(admin, "PATCH", `/api/users/${user.id}`, { teams: ["api"] });
+      expect(limited.status).toBe(200);
+      expect(status(yield* put(url, secret, "anything"))).toBe(403);
+      expect(status(yield* put(url, secret, "api"))).toBe(202);
+      // A token made for a team since taken away stops working for it.
+      const old = yield* createToken(user.session, { name: "api only", access: "write", teams: ["api"] });
+      yield* api(admin, "PATCH", `/api/users/${user.id}`, { teams: ["web"] });
+      expect(status(yield* put(url, old.secret, "api"))).toBe(403);
+      expect(status(yield* put(url, old.secret, "web"))).toBe(403);
+
+      const listed = yield* jsonOf<{ users: { id: string; teams: string[] | null }[] }>(
+        yield* api(admin, "GET", "/api/users"),
+      );
+      expect(listed.users.find((u) => u.id === user.id)?.teams).toEqual(["web"]);
+
+      // Clearing the list gives every team back.
+      yield* api(admin, "PATCH", `/api/users/${user.id}`, { teams: null });
+      expect(status(yield* put(url, secret, "anything"))).toBe(202);
+      expect(status(yield* put(url, old.secret, "api"))).toBe(202);
+    }),
+  );
+
+  test(
+    "is for administrators to assign, and refuses malformed lists",
+    Effect.gen(function* () {
+      const { url, setupUrl } = yield* stack;
+      const admin = yield* Harness.setup(url, setupUrl);
+      const user = yield* invite(admin, "selfscope@example.com", "writer");
+      const self = yield* api(user.session, "PATCH", `/api/users/${user.id}`, { teams: null });
+      expect(self.status).toBe(403);
+      for (const teams of [["a/b"], "web", [1], [""]]) {
+        expect(
+          status(yield* api(admin, "PATCH", `/api/users/${user.id}`, { teams })),
+          JSON.stringify(teams),
+        ).toBe(400);
+      }
+      // Changing something else leaves the teams alone.
+      yield* api(admin, "PATCH", `/api/users/${user.id}`, { teams: ["web"] });
+      const renamed = yield* jsonOf<{ user: { teams: string[] | null } }>(
+        yield* api(admin, "PATCH", `/api/users/${user.id}`, { name: "Renamed" }),
+      );
+      expect(renamed.user.teams).toEqual(["web"]);
     }),
   );
 });

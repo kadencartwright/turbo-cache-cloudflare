@@ -15,7 +15,7 @@
  *
  *   GET    /api/users              everyone, with passkey and token counts
  *   POST   /api/users              invite someone
- *   PATCH  /api/users/:id          change role or name, disable or enable
+ *   PATCH  /api/users/:id          change role, name or teams, disable or enable
  *   DELETE /api/users/:id          delete, revoking their tokens
  *   POST   /api/users/:id/link     a new sign-in link
  *   POST   /api/users/:id/sign-out end all their sessions
@@ -32,12 +32,14 @@ import type { Db } from "./db.ts";
 import type { Email } from "./email.ts";
 import { fail, json } from "./http.ts";
 import { isAccess, isAdmin, isRole, roleAllows } from "./roles.ts";
-import { isTeamName, sha256Hex, type Tokens } from "./tokens.ts";
+import { parseTeams, type Scopes, within } from "./scopes.ts";
+import { sha256Hex, type Tokens } from "./tokens.ts";
 
 export interface ApiDependencies {
   readonly db: Db;
   readonly auth: Auth;
   readonly tokens: Tokens;
+  readonly scopes: Scopes;
   readonly email: Email;
   readonly setupToken: Effect.Effect<Redacted.Redacted<string>>;
   /** Who the setup token signs in. */
@@ -64,7 +66,15 @@ const parseName = (value: unknown): string | undefined => {
   return name.length >= 1 && name.length <= 100 ? name : undefined;
 };
 
-export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDependencies) => {
+export const make = ({
+  db,
+  auth,
+  tokens,
+  scopes,
+  email,
+  setupToken,
+  adminEmail,
+}: ApiDependencies) => {
   const audit = (
     actor: User | undefined,
     action: string,
@@ -182,12 +192,12 @@ export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDep
       if (!roleAllows(user.role, body.access)) {
         return fail(403, "forbidden", "Your role only allows read tokens.");
       }
-      const teams = body.teams ?? null;
-      if (
-        teams !== null &&
-        !(Array.isArray(teams) && teams.length >= 1 && teams.length <= 20 && teams.every(isTeamName))
-      ) {
-        return fail(400, "bad_request", "Teams must be a list of 1 to 20 team names.");
+      const teams = parseTeams(body.teams);
+      if (teams === undefined) return fail(400, "bad_request", "Teams must be a list of team names.");
+      // A token may be limited to fewer teams than its owner, never more.
+      const allowed = yield* scopes.get(user.id);
+      if (teams !== null && !within(teams, allowed)) {
+        return fail(403, "forbidden", `You may only use these teams: ${allowed?.join(", ")}.`);
       }
       const days = body.expiresInDays ?? null;
       if (
@@ -202,7 +212,7 @@ export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDep
           userId: user.id,
           name,
           access: body.access,
-          teams: teams as ReadonlyArray<string> | null,
+          teams,
           expiresAt: days === null ? null : now + days * 86_400_000,
         },
         now,
@@ -225,16 +235,18 @@ export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDep
     });
 
   const listUsers = Effect.gen(function* () {
-    const [users, passkeys, tokenCounts] = yield* Effect.all([
+    const [users, passkeys, tokenCounts, teams] = yield* Effect.all([
       auth.list,
       auth.passkeyCounts,
       tokens.countsByUser,
+      scopes.all,
     ]);
     return json({
       users: users.map((user) => ({
         ...user,
         passkeys: passkeys.get(user.id) ?? 0,
         tokens: tokenCounts.get(user.id) ?? 0,
+        teams: teams.get(user.id) ?? null,
       })),
     });
   });
@@ -250,14 +262,21 @@ export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDep
       if ((yield* auth.findByEmail(address)) !== undefined) {
         return fail(409, "conflict", "Someone with that email address already exists.");
       }
+      const teams = parseTeams(body?.teams);
+      if (teams === undefined) return fail(400, "bad_request", "Teams must be a list of team names.");
       const user = yield* auth.create({ email: address, name, role });
-      yield* audit(actor, "user.invited", user.id, { email: address, role });
+      yield* scopes.set(user.id, teams);
+      yield* audit(actor, "user.invited", user.id, {
+        email: address,
+        role,
+        ...(teams === null ? {} : { teams: teams.join(", ") }),
+      });
       const delivery = yield* deliverLink(
         user,
         request,
         `${actor.name || actor.email} invited you to Turbo Cache.`,
       );
-      return json({ user: { ...user, passkeys: 0, tokens: 0 }, ...delivery }, 201);
+      return json({ user: { ...user, passkeys: 0, tokens: 0, teams }, ...delivery }, 201);
     });
 
   const updateUser = (actor: User, id: string, request: HttpServerRequest) =>
@@ -286,10 +305,20 @@ export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDep
       if (target.id === actor.id && (change.role !== undefined || change.disabled !== undefined)) {
         return fail(409, "conflict", "You cannot change your own role or disable yourself.");
       }
+      // Teams are about cache access only, so an administrator may change their own.
+      const teams = "teams" in body ? parseTeams(body.teams) : undefined;
+      if ("teams" in body && teams === undefined) {
+        return fail(400, "bad_request", "Teams must be a list of team names.");
+      }
       const updated = yield* auth.update(id, change);
       if (change.disabled === true) yield* auth.revokeSessions(id);
-      yield* audit(actor, "user.updated", id, { email: target.email, ...change });
-      return json({ user: updated });
+      if (teams !== undefined) yield* scopes.set(id, teams);
+      yield* audit(actor, "user.updated", id, {
+        email: target.email,
+        ...change,
+        ...(teams === undefined ? {} : { teams: teams === null ? "all teams" : teams.join(", ") }),
+      });
+      return json({ user: { ...updated, teams: yield* scopes.get(id) } });
     });
 
   const deleteUser = (actor: User, id: string) =>
@@ -298,6 +327,7 @@ export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDep
       if (target === undefined) return fail(404, "not_found", "No such user.");
       if (target.id === actor.id) return fail(409, "conflict", "You cannot delete yourself.");
       yield* tokens.revokeAllForUser(id, Date.now());
+      yield* scopes.set(id, null);
       yield* auth.remove(id);
       yield* audit(actor, "user.deleted", id, { email: target.email });
       return json({ ok: true });
@@ -374,7 +404,12 @@ export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDep
       if (user === undefined) return fail(401, "unauthorized", "Sign in first.");
 
       if (path === "/api/me") {
-        if (method === "GET") return json({ user, emailEnabled: email !== undefined });
+        if (method === "GET") {
+          return json({
+            user: { ...user, teams: yield* scopes.get(user.id) },
+            emailEnabled: email !== undefined,
+          });
+        }
         if (method === "PATCH") {
           const name = parseName((yield* readBody(request))?.name);
           if (name === undefined) return fail(400, "bad_request", "A name is 1 to 100 characters.");

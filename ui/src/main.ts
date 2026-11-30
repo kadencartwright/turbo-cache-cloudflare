@@ -56,6 +56,9 @@ export const Model = Schema.Struct({
   inviteEmail: Schema.String,
   inviteName: Schema.String,
   inviteRole: Api.Role,
+  inviteTeams: Schema.String,
+  /** The user whose teams are being edited, and the text typed so far. */
+  editTeams: Schema.NullOr(Schema.Struct({ id: Schema.String, text: Schema.String })),
   confirmDelete: Schema.NullOr(Schema.String),
   deleteConfirmText: Schema.String,
   audit: Schema.Array(Api.AuditEvent),
@@ -112,6 +115,11 @@ export const Message = defineMessageUnion({
   ChangedInviteEmail: { value: Schema.String },
   ChangedInviteName: { value: Schema.String },
   ChangedInviteRole: { value: Schema.String },
+  ChangedInviteTeams: { value: Schema.String },
+  ClickedEditTeams: { id: Schema.String },
+  ChangedEditTeams: { value: Schema.String },
+  CancelledEditTeams: {},
+  SubmittedEditTeams: {},
   SubmittedInvite: {},
   GotLink: { email: Schema.String, link: Schema.String, emailed: Schema.Boolean },
   ChangedUserRole: { id: Schema.String, value: Schema.String },
@@ -239,8 +247,30 @@ const FetchUsers = Command.define("FetchUsers", {
   ),
 });
 
+const SetTeams = Command.define("SetTeams", {
+  args: { id: Schema.String, teams: Schema.NullOr(Schema.Array(Schema.String)) },
+  messages: [Message.ChangedUsers, Message.Failed],
+  execute: ({ id, teams }) =>
+    Api.updateUser(id, { teams }).pipe(
+      Effect.as(
+        Message.ChangedUsers({
+          notice:
+            teams === null
+              ? "They may now use every team."
+              : `They may now use only: ${teams.join(", ")}. This applies to all their tokens immediately.`,
+        }),
+      ),
+      Effect.catch(failed),
+    ),
+});
+
 const Invite = Command.define("Invite", {
-  args: { email: Schema.String, name: Schema.String, role: Api.Role },
+  args: {
+    email: Schema.String,
+    name: Schema.String,
+    role: Api.Role,
+    teams: Schema.NullOr(Schema.Array(Schema.String)),
+  },
   messages: [Message.GotLink, Message.Failed],
   execute: (input) =>
     Api.invite(input).pipe(
@@ -536,7 +566,8 @@ export const update = (model: Model, message: Message): R =>
               ? "Never expires"
               : `Expires ${new Date(token.expiresAt).toLocaleDateString()}`,
           ].join(" · "),
-          teams: token.teams,
+          // Unlimited tokens still only work for their owner's teams.
+          teams: token.teams ?? model.me?.teams ?? null,
           emailed: false,
           copied: false,
           copiedEnv: false,
@@ -556,6 +587,29 @@ export const update = (model: Model, message: Message): R =>
     ChangedInviteName: ({ value }) => ({ model: { ...model, inviteName: value } }),
     ChangedInviteRole: ({ value }) =>
       isRole(value) ? { model: { ...model, inviteRole: value } } : { model },
+    ChangedInviteTeams: ({ value }) => ({ model: { ...model, inviteTeams: value } }),
+    ClickedEditTeams: ({ id }) => ({
+      model: {
+        ...model,
+        editTeams: { id, text: (model.users.find((u) => u.id === id)?.teams ?? []).join(", ") },
+      },
+    }),
+    ChangedEditTeams: ({ value }) => ({
+      model: {
+        ...model,
+        editTeams: model.editTeams === null ? null : { ...model.editTeams, text: value },
+      },
+    }),
+    CancelledEditTeams: () => ({ model: { ...model, editTeams: null } }),
+    SubmittedEditTeams: () =>
+      model.editTeams === null
+        ? { model }
+        : {
+            model: { ...model, editTeams: null },
+            commands: [
+              SetTeams({ id: model.editTeams.id, teams: parseTeams(model.editTeams.text) }),
+            ],
+          },
     SubmittedInvite: () =>
       model.busy || model.inviteEmail.trim() === ""
         ? { model }
@@ -566,6 +620,7 @@ export const update = (model: Model, message: Message): R =>
                 email: model.inviteEmail.trim(),
                 name: model.inviteName.trim(),
                 role: model.inviteRole,
+                teams: parseTeams(model.inviteTeams),
               }),
             ],
           },
@@ -575,6 +630,7 @@ export const update = (model: Model, message: Message): R =>
         busy: false,
         inviteEmail: "",
         inviteName: "",
+        inviteTeams: "",
         notice: emailed ? `Emailed a sign-in link to ${email}.` : "",
         reveal:
           link === ""
@@ -630,7 +686,8 @@ export const update = (model: Model, message: Message): R =>
         : { model },
     ChangedUsers: ({ notice }) => ({
       model: { ...model, notice, error: "" },
-      commands: [FetchUsers(), FetchAllTokens()],
+      // Their own teams may be what changed, so who they are is fetched again too.
+      commands: [FetchUsers(), FetchAllTokens(), FetchMe()],
     }),
     GotAudit: ({ events }) => ({ model: { ...model, audit: events } }),
 
@@ -693,6 +750,8 @@ const emptyModel: Model = {
   inviteEmail: "",
   inviteName: "",
   inviteRole: "reader",
+  inviteTeams: "",
+  editTeams: null,
   confirmDelete: null,
   deleteConfirmText: "",
   audit: [],

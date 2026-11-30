@@ -57,6 +57,8 @@ export const User = Schema.Struct({
   role: Role,
   disabled: Schema.Boolean,
   createdAt: Schema.Number,
+  /** Teams they may use the cache for. `null` means every team. */
+  teams: Schema.NullOr(Schema.Array(Schema.String)),
 });
 export type User = typeof User.Type;
 
@@ -198,12 +200,20 @@ export const users = call("GET", "/api/users").pipe(
   Effect.map((body) => body.users),
 );
 
-export const invite = (input: { email: string; name: string; role: Role }) =>
+export const invite = (input: {
+  email: string;
+  name: string;
+  role: Role;
+  teams: ReadonlyArray<string> | null;
+}) =>
   call("POST", "/api/users", input).pipe(
     Effect.flatMap(decode(Schema.Struct({ user: ListedUser, ...Delivery.fields }))),
   );
 
-export const updateUser = (id: string, change: { role?: Role; disabled?: boolean }) =>
+export const updateUser = (
+  id: string,
+  change: { role?: Role; disabled?: boolean; teams?: ReadonlyArray<string> | null },
+) =>
   call("PATCH", `/api/users/${id}`, change);
 
 export const deleteUser = (id: string) => call("DELETE", `/api/users/${id}`);
