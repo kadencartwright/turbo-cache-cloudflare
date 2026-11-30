@@ -1,0 +1,46 @@
+{
+  "name": "turbo-cache-cloudflare",
+  "version": "0.1.0",
+  "description": "Self-hosted Turborepo remote cache on Cloudflare Workers and R2, as a reusable Alchemy stack written in Effect.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@11.20.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./worker": "./src/worker.ts",
+    "./stack": "./alchemy.run.ts"
+  },
+  "files": [
+    "src",
+    "alchemy.run.ts"
+  ],
+  "scripts": {
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy",
+    "dev": "alchemy dev alchemy.dev.ts",
+    "typecheck": "tsc -p .",
+    "test": "pnpm typecheck && vitest run",
+    "test:unit": "vitest run test/protocol.test.ts"
+  },
+  "peerDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "^4.1.4"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@alchemy.run/test": "2.0.0-beta.87",
+    "@cloudflare/workers-types": "5.20261125.1",
+    "@effect/platform-node": "4.1.5",
+    "@effect/vitest": "4.1.5",
+    "@types/node": "24.19.4",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.1.5",
+    "turbo": "^2.6.0",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}
