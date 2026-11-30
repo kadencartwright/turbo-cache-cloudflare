@@ -31,14 +31,18 @@
     "effect": "^4.1.4"
   },
   "devDependencies": {
+    "@alchemy.run/better-auth": "2.0.0-beta.87",
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
     "@alchemy.run/test": "2.0.0-beta.87",
+    "@better-auth/passkey": "1.7.29",
     "@cloudflare/workers-types": "5.20261125.1",
     "@effect/platform-node": "4.1.5",
     "@effect/vitest": "4.1.5",
     "@types/node": "24.19.4",
     "alchemy": "2.0.0-beta.87",
+    "better-auth": "1.7.29",
     "effect": "4.1.5",
+    "kysely": "^0.29.9",
     "turbo": "^2.6.0",
     "typescript": "5.9.3",
     "vitest": "5.1.2"

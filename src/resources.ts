@@ -1,8 +1,8 @@
 /**
  * What the cache is made of besides its Worker: the R2 bucket that holds the
- * artifacts and the two bearer tokens that guard it. Each is a plain Alchemy
- * resource, so a stack can `yield*` it to read its attributes or bind it into
- * something else.
+ * artifacts, the D1 database that holds its users and their tokens, and the
+ * setup token. Each is a plain Alchemy resource, so a stack can `yield*` it to
+ * read its attributes or bind it into something else.
  */
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
@@ -42,11 +42,19 @@ export const Artifacts = Cloudflare.R2.Bucket(
 );
 
 /**
- * Token that may read and write artifacts. Give it only to CI on branches you
- * trust: whoever holds it can put a build output in front of everyone else.
- * Minted once per stage and kept in the stage's state.
+ * Users, sessions and passkeys (managed by Better Auth), plus the cache
+ * tokens and the audit log (`migrations/`).
  */
-export const ReadWriteToken = Alchemy.Random("ReadWriteToken");
+export const Database = Cloudflare.D1.Database(
+  "Database",
+  Effect.sync(() => ({
+    migrations: decodeURIComponent(new URL("../migrations", import.meta.url).pathname),
+  })),
+);
 
-/** Token that may only read artifacts: for laptops and untrusted pull requests. */
-export const ReadOnlyToken = Alchemy.Random("ReadOnlyToken");
+/**
+ * Lets whoever can read the deploy output sign in as the first administrator.
+ * It is the way in before anyone has a passkey, and the way back in if every
+ * administrator loses theirs. Minted once per stage and kept in its state.
+ */
+export const SetupToken = Alchemy.Random("SetupToken");
