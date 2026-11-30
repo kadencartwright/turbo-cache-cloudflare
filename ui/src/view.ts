@@ -214,8 +214,57 @@ const summary = (tokens: ReadonlyArray<Api.Token>) => {
   ].join(" · ");
 };
 
-const teamTags = (h: H, teams: ReadonlyArray<string>): ReadonlyArray<Html | string> =>
-  teams.flatMap((team) => [h.span([h.Class("team-tag")], [team]), " "]);
+/**
+ * Team names as tags. When `known` is given, a name that is not in it belongs
+ * to a team since deleted, and is struck through: it matches nothing.
+ */
+const teamTags = (h: H, teams: ReadonlyArray<string>, known?: ReadonlyArray<string>): ReadonlyArray<Html | string> =>
+  teams.flatMap((team) =>
+    known === undefined || known.includes(team)
+      ? [h.span([h.Class("team-tag")], [team]), " "]
+      : [h.span([h.Class("team-tag team-gone"), h.Title("This team was deleted")], [team]), " "],
+  );
+
+/** Teams to tick, from the ones that exist. */
+const teamPicker = (
+  h: H,
+  options: {
+    name: string;
+    label: ReadonlyArray<Html | string>;
+    teams: ReadonlyArray<Api.Team>;
+    selected: ReadonlyArray<string>;
+    onToggle: (name: string) => Message;
+    hint: string;
+    none: string;
+  },
+): Html =>
+  h.div(
+    [h.Class("field"), h.Role("group"), h.AriaLabel(options.label.filter((part) => typeof part === "string").join("").trim())],
+    [
+      h.span([h.Class("field-label")], options.label),
+      options.teams.length === 0
+        ? h.div([h.Class("plain-value muted")], [options.none])
+        : h.div(
+            [h.Class("radio-row")],
+            options.teams.map((team) =>
+              h.label(
+                [h.Class(options.selected.includes(team.name) ? "radio-pill selected" : "radio-pill")],
+                [
+                  h.input([
+                    h.Type("checkbox"),
+                    h.Name(options.name),
+                    h.Value(team.name),
+                    h.Checked(options.selected.includes(team.name)),
+                    h.OnChange(() => options.onToggle(team.name)),
+                  ]),
+                  h.span([h.Class("mono")], [team.name]),
+                ],
+              ),
+            ),
+          ),
+      h.span([h.Class("hint")], [options.hint]),
+    ],
+  );
 
 /**
  * `ownerTeams` are the teams the token's owner is limited to, when the view
@@ -358,22 +407,18 @@ const tokensView = (model: Model, me: Api.User, h: H): Html =>
                       ),
                     ],
                   ),
-                  field(
-                    h,
-                    "token-teams",
-                    ["Restrict to teams ", h.span([h.Class("faint")], ["(optional)"])],
-                    h.input([
-                      h.Id("token-teams"),
-                      h.Type("text"),
-                      h.Class("mono"),
-                      h.Placeholder(me.teams === null ? "Leave blank for all teams" : "Leave blank for all of yours"),
-                      h.Value(model.tokenTeams),
-                      h.OnInput((value) => Message.ChangedTokenTeams({ value })),
-                    ]),
-                    me.teams === null
-                      ? "Comma-separated TURBO_TEAM names. Blank allows all teams."
-                      : `You may use: ${me.teams.join(", ")}. Blank allows all of these.`,
-                  ),
+                  teamPicker(h, {
+                    name: "token-team",
+                    label: ["Restrict to teams ", h.span([h.Class("faint")], ["(optional)"])],
+                    teams: model.teams,
+                    selected: model.tokenTeams,
+                    onToggle: (name) => Message.ToggledTokenTeam({ name }),
+                    hint:
+                      me.teams === null
+                        ? "Tick the teams this token is for. None ticked allows every team."
+                        : "Tick the teams this token is for. None ticked allows all of yours.",
+                    none: me.role === "admin" ? "There are no teams yet. Create one under Teams." : "You have no teams. Ask an administrator.",
+                  }),
                 ],
               ),
             ],
@@ -436,8 +481,8 @@ const secretView = (shown: Reveal, h: H): Html =>
                 [h.Class("faint smaller mt-8 mb-20")],
                 [
                   shown.teams === null
-                    ? "This token works for every team. Set TURBO_TEAM to the name your builds share."
-                    : `This token is limited to: ${shown.teams.join(", ")}. Set TURBO_TEAM to one of them.`,
+                    ? "There are no teams yet, so this token cannot be used until an administrator creates one."
+                    : `This token works for: ${shown.teams.join(", ")}. Set TURBO_TEAM to one of them.`,
                 ],
               ),
               h.label(
@@ -586,7 +631,9 @@ const userRow = (model: Model, me: Api.User, user: Api.ListedUser, h: H): Html =
               h.span([], [user.disabled ? `${plural(user.tokens, "token")} suspended` : plural(user.tokens, "active token")]),
               h.span(
                 [h.DataAttribute("teams", "")],
-                user.teams === null ? ["Teams: ", h.strong([], ["All teams"])] : ["Teams: ", ...teamTags(h, user.teams)],
+                user.teams === null
+                  ? ["Teams: ", h.strong([], ["All teams"])]
+                  : ["Teams: ", ...teamTags(h, user.teams, model.teamsLoaded ? model.teams.map((team) => team.name) : undefined)],
               ),
             ],
           ),
@@ -596,20 +643,15 @@ const userRow = (model: Model, me: Api.User, user: Api.ListedUser, h: H): Html =
                 h.form(
                   [h.Class("team-editor"), h.OnSubmit(Message.SubmittedEditTeams())],
                   [
-                    field(
-                      h,
-                      `teams-${user.id}`,
-                      [`Teams ${user.name} may use`],
-                      h.input([
-                        h.Id(`teams-${user.id}`),
-                        h.Type("text"),
-                        h.Class("mono"),
-                        h.Placeholder("Leave blank for all teams"),
-                        h.Value(editing.text),
-                        h.OnInput((value) => Message.ChangedEditTeams({ value })),
-                      ]),
-                      "Comma-separated team names. Takes effect on their tokens' next request. Blank allows every team.",
-                    ),
+                    teamPicker(h, {
+                      name: `teams-${user.id}`,
+                      label: [`Teams ${user.name} may use`],
+                      teams: model.teams,
+                      selected: editing.selected,
+                      onToggle: (name) => Message.ToggledEditTeam({ name }),
+                      hint: "Takes effect on their tokens' next request. None ticked allows every team.",
+                      none: "There are no teams yet. Create one under Teams.",
+                    }),
                     h.div(
                       [h.Class("row mt-8")],
                       [
@@ -707,20 +749,15 @@ const usersView = (model: Model, me: Api.User, h: H): Html => {
                   h.div(
                     [h.Class("form-full")],
                     [
-                      field(
-                        h,
-                        "invite-teams",
-                        ["Teams they may use ", h.span([h.Class("faint")], ["(optional)"])],
-                        h.input([
-                          h.Id("invite-teams"),
-                          h.Type("text"),
-                          h.Class("mono"),
-                          h.Placeholder("Leave blank for all teams"),
-                          h.Value(model.inviteTeams),
-                          h.OnInput((value) => Message.ChangedInviteTeams({ value })),
-                        ]),
-                        "Comma-separated TURBO_TEAM names. Their tokens will only work for these. You can change it later.",
-                      ),
+                      teamPicker(h, {
+                        name: "invite-team",
+                        label: ["Teams they may use ", h.span([h.Class("faint")], ["(optional)"])],
+                        teams: model.teams,
+                        selected: model.inviteTeams,
+                        onToggle: (name) => Message.ToggledInviteTeam({ name }),
+                        hint: "Their tokens will only work for the teams ticked. None ticked allows every team. You can change it later.",
+                        none: "There are no teams yet. Create one under Teams.",
+                      }),
                     ],
                   ),
                 ],
@@ -834,6 +871,173 @@ const deleteView = (model: Model, user: Api.ListedUser, h: H): Html => {
   );
 };
 
+// ---------------------------------------------------------------- teams
+
+const teamsView = (model: Model, h: H): Html =>
+  h.div(
+    [],
+    [
+      pageHead(h, "Teams", "A team is a name builds share as TURBO_TEAM. The cache only serves the teams listed here."),
+      h.form(
+        [h.Class("card"), h.OnSubmit(Message.SubmittedTeam())],
+        [
+          h.div(
+            [h.Class("card-header")],
+            [h.h2([h.Class("h-plain")], ["Create a team"]), h.span([h.Class("faint smaller")], ["Builds can use it at once"])],
+          ),
+          h.div(
+            [h.Class("card-pad")],
+            [
+              h.div(
+                [h.Class("form-grid")],
+                [
+                  field(
+                    h,
+                    "team-name",
+                    ["Team name"],
+                    h.input([
+                      h.Id("team-name"),
+                      h.Type("text"),
+                      h.Class("mono"),
+                      h.Placeholder("e.g. web"),
+                      h.Value(model.teamName),
+                      h.OnInput((value) => Message.ChangedTeamName({ value })),
+                    ]),
+                    "Letters, digits, hyphens and underscores. It cannot be renamed.",
+                  ),
+                  field(
+                    h,
+                    "team-description",
+                    ["Description ", h.span([h.Class("faint")], ["(optional)"])],
+                    h.input([
+                      h.Id("team-description"),
+                      h.Type("text"),
+                      h.Placeholder("What builds use this team"),
+                      h.Value(model.teamDescription),
+                      h.OnInput((value) => Message.ChangedTeamDescription({ value })),
+                    ]),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          h.div(
+            [h.Class("card-footer")],
+            [
+              h.span([h.Class("muted small")], ["Users with no teams assigned can use it straight away."]),
+              h.button([h.Class("btn btn-primary"), h.Type("submit"), h.Disabled(model.busy || model.teamName.trim() === "")], ["Create team"]),
+            ],
+          ),
+        ],
+      ),
+      h.div(
+        [h.Class("card")],
+        [
+          h.div([h.Class("card-header")], [h.h2([h.Class("h-plain")], ["All teams"]), h.span([h.Class("muted small")], [plural(model.teams.length, "team")])]),
+          model.teams.length === 0
+            ? h.p([h.Class("empty")], [model.teamsLoaded ? "No teams yet. Until there is one, the cache refuses every request." : "Loading…"])
+            : h.ul(
+                [h.Class("ledger-list")],
+                model.teams.map((team) =>
+                  h.li(
+                    [h.Class("ledger-row"), h.DataAttribute("team", team.name)],
+                    [
+                      h.div(
+                        [h.Class("row-main")],
+                        [
+                          h.div([h.Class("row-title-line")], [h.span([h.Class("row-name mono")], [team.name])]),
+                          h.div(
+                            [h.Class("row-meta")],
+                            [
+                              ...(team.description === "" ? [] : [h.span([], [team.description])]),
+                              h.span([], [team.users === undefined || team.users === 0 ? "No users limited to it" : `${plural(team.users, "user")} limited to it`]),
+                              h.span([], [`Created ${date(team.createdAt)}`]),
+                            ],
+                          ),
+                        ],
+                      ),
+                      h.div(
+                        [h.Class("row-actions")],
+                        [
+                          h.button(
+                            [h.Class("btn btn-sm btn-danger-ghost"), h.Type("button"), h.AriaLabel(`Delete ${team.name}`), h.OnClick(Message.ClickedDeleteTeam({ name: team.name }))],
+                            ["Delete"],
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+        ],
+      ),
+    ],
+  );
+
+/** Deleting a team: what stops working, and its name typed out to go ahead. */
+const deleteTeamView = (model: Model, team: Api.Team, h: H): Html => {
+  const matches = model.deleteConfirmText.trim() === team.name;
+  return h.div(
+    [h.Class("modal-stage")],
+    [
+      h.form(
+        [h.Class("modal-box"), h.Role("alertdialog"), h.AriaLabel(`Delete team ${team.name}?`), h.OnSubmit(Message.ConfirmedDeleteTeam({ name: team.name }))],
+        [
+          h.div(
+            [h.Class("card-pad")],
+            [
+              h.div([h.Class("mb-8")], [badge(h, "Takes effect immediately", "danger")]),
+              h.h1([h.Class("h-screen")], [`Delete team ${team.name}?`]),
+              h.p([h.Class("subtitle")], ["Builds using this team will stop getting cache hits and their uploads will be refused."]),
+              h.ul(
+                [h.Class("consequence-list")],
+                [
+                  h.li([], [h.strong([], ["Every request"]), " with TURBO_TEAM=", h.span([h.Class("mono")], [team.name]), " will be refused."]),
+                  h.li(
+                    [],
+                    [
+                      h.strong([], [team.users === undefined || team.users === 0 ? "No users" : plural(team.users, "user")]),
+                      " limited to it keep its name, which will match nothing. They are not given other teams.",
+                    ],
+                  ),
+                  h.li([], [h.strong([], ["Its artifacts"]), " are not erased. They stay until they expire."]),
+                  h.li([], ["Creating a team with this name again ", h.strong([], ["brings all of that back"]), "."]),
+                ],
+              ),
+              h.div(
+                [h.Class("mt-16")],
+                [
+                  field(
+                    h,
+                    "delete-team-confirm",
+                    ["Type ", h.span([h.Class("mono")], [team.name]), " to confirm"],
+                    h.input([
+                      h.Id("delete-team-confirm"),
+                      h.Type("text"),
+                      h.Class("mono"),
+                      h.Placeholder(team.name),
+                      h.Value(model.deleteConfirmText),
+                      h.Attribute("autocomplete", "off"),
+                      h.OnInput((value) => Message.ChangedDeleteConfirm({ value })),
+                    ]),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          h.div(
+            [h.Class("card-footer")],
+            [
+              h.button([h.Class("btn"), h.Type("button"), h.OnClick(Message.CancelledDeleteTeam())], ["Cancel"]),
+              h.button([h.Class("btn btn-danger"), h.Type("submit"), h.Disabled(!matches)], ["Delete team"]),
+            ],
+          ),
+        ],
+      ),
+    ],
+  );
+};
+
 // ---------------------------------------------------------------- audit
 
 const text = (value: unknown) => (typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : "");
@@ -863,6 +1067,10 @@ const describe = (event: Api.AuditEvent, h: H): ReadonlyArray<Html | string> => 
           ...(detail.name === undefined ? [] : [`name to ${text(detail.name)}`]),
         ].join(", "),
       ];
+    case "team.created":
+      return [who, " created team ", mono(event.target)];
+    case "team.deleted":
+      return [who, " deleted team ", mono(event.target)];
     case "user.deleted":
       return [who, " deleted ", mono(detail.email)];
     case "user.link":
@@ -881,7 +1089,7 @@ const describe = (event: Api.AuditEvent, h: H): ReadonlyArray<Html | string> => 
 };
 
 const isDangerous = (event: Api.AuditEvent) =>
-  ["user.deleted", "token.revoked", "setup.refused"].includes(event.action) ||
+  ["user.deleted", "team.deleted", "token.revoked", "setup.refused"].includes(event.action) ||
   (event.action === "user.updated" && (event.detail as { disabled?: unknown } | null)?.disabled === true);
 
 const auditView = (model: Model, h: H): Html => {
@@ -1130,9 +1338,21 @@ const welcomeView = (me: Api.User, h: H): Html =>
             "You have no passkey. Without one you will need a new sign-in link when this session ends.",
             h.button([h.Class("btn btn-primary"), h.Type("button"), h.OnClick(Message.ShowedPage({ page: "account" }))], ["Add a passkey"]),
           ),
+          ...(me.role === "admin"
+            ? [
+                step(
+                  h,
+                  "2",
+                  false,
+                  [h.h3([h.Class("h-plain")], ["Create a team"])],
+                  "A team is the name builds share as TURBO_TEAM. The cache refuses every request until one exists.",
+                  h.button([h.Class("btn"), h.Type("button"), h.OnClick(Message.ShowedPage({ page: "teams" }))], ["Create a team"]),
+                ),
+              ]
+            : []),
           step(
             h,
-            "2",
+            me.role === "admin" ? "3" : "2",
             false,
             [h.h3([h.Class("h-plain")], ["Create your first cache token"])],
             "Make a token and set TURBO_API, TURBO_TEAM and TURBO_TOKEN on your laptop or CI runner.",
@@ -1142,7 +1362,7 @@ const welcomeView = (me: Api.User, h: H): Html =>
             ? [
                 step(
                   h,
-                  "3",
+                  "4",
                   false,
                   [h.h3([h.Class("h-plain")], ["Invite teammates"]), h.span([h.Class("faint")], ["(optional)"])],
                   "Add a second administrator as a backup, or invite developers as writers or readers.",
@@ -1168,6 +1388,7 @@ const header = (model: Model, me: Api.User, h: H, withNav: boolean): Html => {
     ...(me.role === "admin"
       ? ([
           ["users", "Users", model.users.length === 0 ? null : model.users.length],
+          ["teams", "Teams", model.teamsLoaded ? model.teams.length : null],
           ["all-tokens", "All tokens", model.allTokens.length === 0 ? null : model.allTokens.filter(isLive).length],
           ["audit", "Audit log", null],
         ] as const)
@@ -1241,11 +1462,41 @@ const noPasskey = (model: Model, h: H): ReadonlyArray<Html> =>
       ]
     : [];
 
+/** With no teams the cache serves nobody, so say so wherever tokens are made. */
+const noTeams = (model: Model, me: Api.User, h: H): ReadonlyArray<Html> =>
+  model.teamsLoaded && model.teams.length === 0 && model.page === "tokens"
+    ? [
+        h.div(
+          [h.Class("callout callout-warn"), h.Role("note")],
+          [
+            h.div(
+              [h.Class("grow")],
+              [
+                h.div([h.Class("callout-title")], [me.role === "admin" ? "No teams yet" : "You have no teams"]),
+                h.div(
+                  [h.Class("callout-body")],
+                  [
+                    me.role === "admin"
+                      ? "The cache only serves teams you have created. Until there is one, it refuses every request."
+                      : "The cache only serves teams an administrator has created and let you use. Ask one.",
+                  ],
+                ),
+              ],
+            ),
+            ...(me.role === "admin"
+              ? [h.button([h.Class("btn btn-sm btn-primary"), h.Type("button"), h.OnClick(Message.ShowedPage({ page: "teams" }))], ["Create a team"])]
+              : []),
+          ],
+        ),
+      ]
+    : [];
+
 const titles: Record<Page, string> = {
   welcome: "Finish setting up",
   tokens: "My tokens",
   account: "Account",
   users: "Users",
+  teams: "Teams",
   "all-tokens": "All tokens",
   audit: "Audit log",
 };
@@ -1277,6 +1528,11 @@ export const view = (model: Model, h: H): Document => {
     return { title: `Delete ${deleting.name}? · Turbo Cache`, body: h.div([], [header(model, me, h, false), deleteView(model, deleting, h)]) };
   }
 
+  const deletingTeam = model.confirmDeleteTeam === null ? undefined : model.teams.find((team) => team.name === model.confirmDeleteTeam);
+  if (deletingTeam !== undefined) {
+    return { title: `Delete team ${deletingTeam.name}? · Turbo Cache`, body: h.div([], [header(model, me, h, false), deleteTeamView(model, deletingTeam, h)]) };
+  }
+
   return {
     title: `${titles[model.page]} · Turbo Cache`,
     body: h.div(
@@ -1287,6 +1543,7 @@ export const view = (model: Model, h: H): Document => {
           [h.Class("container")],
           [
             ...noPasskey(model, h),
+            ...noTeams(model, me, h),
             ...notices(model, h),
             model.page === "welcome"
               ? welcomeView(me, h)
@@ -1296,6 +1553,8 @@ export const view = (model: Model, h: H): Document => {
                   ? accountView(model, me, h)
                   : model.page === "users"
                     ? usersView(model, me, h)
+                    : model.page === "teams"
+                      ? teamsView(model, h)
                     : model.page === "all-tokens"
                       ? allTokensView(model, h)
                       : auditView(model, h),

@@ -108,7 +108,9 @@ describe("admin UI", () => {
         await page.getByRole("heading", { name: "My tokens" }).waitFor();
         await page.getByLabel("Token name").fill("browser-ci");
         await page.getByRole("radio", { name: "Read & write" }).check();
-        await page.getByLabel("Restrict to teams (optional)").fill("web, docs");
+        // Teams are ticked from the ones that exist, not typed.
+        await page.locator('input[name="token-team"][value="web"]').check();
+        await page.locator('input[name="token-team"][value="docs"]').check();
         await page.getByLabel("Expiration").selectOption("30");
         await page.getByRole("button", { name: "Create token" }).click();
 
@@ -197,7 +199,8 @@ describe("admin UI", () => {
         // Assign them teams: it shows on their row and says when it takes effect.
         await row.locator("[data-teams]").getByText("All teams").waitFor();
         await row.getByRole("button", { name: "Teams" }).click();
-        await row.getByLabel("Teams Invited Person may use").fill("web, docs");
+        await row.locator('input[type="checkbox"][value="web"]').check();
+        await row.locator('input[type="checkbox"][value="docs"]').check();
         await shot(page, "6-users");
         await row.getByRole("button", { name: "Save teams" }).click();
         await page.getByText("They may now use only: web, docs.").waitFor();
@@ -221,7 +224,13 @@ describe("admin UI", () => {
         await invited.getByRole("button", { name: /Skip for now/ }).click();
         await invited.getByRole("heading", { name: "My tokens" }).waitFor();
         await invited.getByText("Invited Person").first().waitFor();
-        await invited.getByText("You may use: web, docs.").waitFor();
+        // They are only offered the teams they were given.
+        await invited.locator('input[name="token-team"][value="web"]').waitFor();
+        expect(
+          await invited.locator('input[name="token-team"]').evaluateAll((boxes) =>
+            boxes.map((box) => box.getAttribute("value")),
+          ),
+        ).toEqual(["docs", "web"]);
         expect(await invited.locator('[data-nav="users"]').count()).toBe(0);
         expect(await invited.locator('[data-nav="audit"]').count()).toBe(0);
 
@@ -251,6 +260,57 @@ describe("admin UI", () => {
         await page.locator('[data-user="invited@example.com"]').waitFor({ state: "detached" });
         expect(problems).toEqual([]);
       });
+    }),
+  );
+
+  test(
+    "creates a team the cache then serves, and deletes it by name",
+    Effect.gen(function* () {
+      const { url, setupUrl, readWriteToken: token } = yield* stack;
+      const put = call(url, "PUT", "/v8/artifacts/cccccccccccccccc", {
+        token,
+        team: "ui-made",
+        body: Harness.payload(16),
+      });
+      expect((yield* put).status).toBe(403);
+
+      yield* withPage(async (page, problems) => {
+        await page.goto(setupUrl);
+        await page.locator('[data-nav="teams"]').click();
+        await page.getByRole("heading", { name: "Teams", exact: true }).waitFor();
+        await page.getByLabel("Team name").fill("ui-made");
+        await page.getByLabel("Description (optional)").fill("Made in the browser test");
+        await page.getByRole("button", { name: "Create team" }).click();
+        await page.getByText("Team ui-made created.").waitFor();
+        const row = page.locator('[data-team="ui-made"]');
+        await row.getByText("Made in the browser test").waitFor();
+        await row.getByText("No users limited to it").waitFor();
+        await shot(page, "10-teams");
+
+        // A bad name is refused with the reason.
+        await page.getByLabel("Team name").fill("not ok");
+        await page.getByRole("button", { name: "Create team" }).click();
+        await page.getByRole("alert").getByText("A team name is 1 to 64").waitFor();
+        expect(problems.filter((p) => !p.includes("400"))).toEqual([]);
+      });
+      expect((yield* put).status).toBe(202);
+
+      yield* withPage(async (page) => {
+        await page.goto(setupUrl);
+        await page.locator('[data-nav="teams"]').click();
+        await page.locator('[data-team="ui-made"]').getByRole("button", { name: "Delete" }).click();
+        const dialog = page.getByRole("alertdialog");
+        await dialog.getByRole("heading", { name: "Delete team ui-made?" }).waitFor();
+        await dialog.getByText("are not erased").waitFor();
+        const confirm = dialog.getByRole("button", { name: "Delete team" });
+        expect(await confirm.isDisabled()).toBe(true);
+        await dialog.getByRole("textbox").fill("ui-made");
+        await shot(page, "11-delete-team");
+        await confirm.click();
+        await page.getByText("Team ui-made deleted.").waitFor();
+        await page.locator('[data-team="ui-made"]').waitFor({ state: "detached" });
+      });
+      expect((yield* put).status).toBe(403);
     }),
   );
 

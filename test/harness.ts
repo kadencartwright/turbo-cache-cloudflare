@@ -77,6 +77,19 @@ export const createToken = (
   );
 
 /**
+ * Teams every suite starts with. A cache request must name an existing team,
+ * and `default` is the one a request without a team falls under.
+ */
+export const TEAMS = [
+  "default", "readonly", "roundtrip", "team-a", "team-b", "team-c", "query", "roles", "web", "docs",
+  "mobile", "api", "anything", "direct", "scoped", "turbo-signed", "turbo-readonly",
+  "turbo-preflight", "turbo-presigned", "turbo-fallback",
+] as const;
+
+export const createTeam = (session: Session, name: string, description = "") =>
+  api(session, "POST", "/api/teams", { name, description });
+
+/**
  * A harness for one test file: the cache deployed locally, the first
  * administrator signed in, and a write and a read token of theirs. `stage`
  * keeps each file's local deployment apart.
@@ -89,6 +102,7 @@ export const make = (stage: string) => {
       Effect.flatMap((outputs) =>
         Effect.gen(function* () {
           const admin = yield* setup(outputs.url, outputs.setupUrl);
+          for (const name of TEAMS) yield* createTeam(admin, name);
           const write = yield* createToken(admin, { name: "test write", access: "write" });
           const read = yield* createToken(admin, { name: "test read", access: "read" });
           return {

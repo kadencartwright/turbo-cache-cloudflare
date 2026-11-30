@@ -9,7 +9,15 @@ import * as Api from "./api.ts";
 
 // MODEL
 
-export const Page = Schema.Literals(["welcome", "tokens", "account", "users", "all-tokens", "audit"]);
+export const Page = Schema.Literals([
+  "welcome",
+  "tokens",
+  "account",
+  "users",
+  "teams",
+  "all-tokens",
+  "audit",
+]);
 export type Page = typeof Page.Type;
 
 /** A secret or link shown once, for the person to copy. */
@@ -49,16 +57,24 @@ export const Model = Schema.Struct({
   welcomeSeen: Schema.Boolean,
   tokenName: Schema.String,
   tokenAccess: Api.Access,
-  tokenTeams: Schema.String,
+  tokenTeams: Schema.Array(Schema.String),
+  // teams
+  teams: Schema.Array(Api.Team),
+  teamsLoaded: Schema.Boolean,
+  teamName: Schema.String,
+  teamDescription: Schema.String,
+  confirmDeleteTeam: Schema.NullOr(Schema.String),
   tokenDays: Schema.String,
   // users
   users: Schema.Array(Api.ListedUser),
   inviteEmail: Schema.String,
   inviteName: Schema.String,
   inviteRole: Api.Role,
-  inviteTeams: Schema.String,
-  /** The user whose teams are being edited, and the text typed so far. */
-  editTeams: Schema.NullOr(Schema.Struct({ id: Schema.String, text: Schema.String })),
+  inviteTeams: Schema.Array(Schema.String),
+  /** The user whose teams are being edited, and the ones ticked so far. */
+  editTeams: Schema.NullOr(
+    Schema.Struct({ id: Schema.String, selected: Schema.Array(Schema.String) }),
+  ),
   confirmDelete: Schema.NullOr(Schema.String),
   deleteConfirmText: Schema.String,
   audit: Schema.Array(Api.AuditEvent),
@@ -104,7 +120,15 @@ export const Message = defineMessageUnion({
   GotAllTokens: { tokens: Schema.Array(Api.Token) },
   ChangedTokenName: { value: Schema.String },
   ChangedTokenAccess: { value: Schema.String },
-  ChangedTokenTeams: { value: Schema.String },
+  ToggledTokenTeam: { name: Schema.String },
+  GotTeams: { teams: Schema.Array(Api.Team) },
+  ChangedTeamName: { value: Schema.String },
+  ChangedTeamDescription: { value: Schema.String },
+  SubmittedTeam: {},
+  ChangedTeams: { notice: Schema.String },
+  ClickedDeleteTeam: { name: Schema.String },
+  CancelledDeleteTeam: {},
+  ConfirmedDeleteTeam: { name: Schema.String },
   ChangedTokenDays: { value: Schema.String },
   SubmittedToken: {},
   CreatedToken: { token: Api.Token, secret: Schema.String },
@@ -115,9 +139,9 @@ export const Message = defineMessageUnion({
   ChangedInviteEmail: { value: Schema.String },
   ChangedInviteName: { value: Schema.String },
   ChangedInviteRole: { value: Schema.String },
-  ChangedInviteTeams: { value: Schema.String },
+  ToggledInviteTeam: { name: Schema.String },
   ClickedEditTeams: { id: Schema.String },
-  ChangedEditTeams: { value: Schema.String },
+  ToggledEditTeam: { name: Schema.String },
   CancelledEditTeams: {},
   SubmittedEditTeams: {},
   SubmittedInvite: {},
@@ -237,6 +261,42 @@ const RevokeToken = Command.define("RevokeToken", {
   messages: [Message.RevokedToken, Message.Failed],
   execute: ({ id }) =>
     Api.revokeToken(id).pipe(Effect.as(Message.RevokedToken()), Effect.catch(failed)),
+});
+
+const FetchTeams = Command.define("FetchTeams", {
+  messages: [Message.GotTeams, Message.Failed],
+  execute: Api.teams.pipe(
+    Effect.map((teams) => Message.GotTeams({ teams })),
+    Effect.catch(failed),
+  ),
+});
+
+const CreateTeam = Command.define("CreateTeam", {
+  args: { name: Schema.String, description: Schema.String },
+  messages: [Message.ChangedTeams, Message.Failed],
+  execute: (input) =>
+    Api.createTeam(input).pipe(
+      Effect.as(
+        Message.ChangedTeams({
+          notice: `Team ${input.name} created. Builds can use it as TURBO_TEAM now.`,
+        }),
+      ),
+      Effect.catch(failed),
+    ),
+});
+
+const DeleteTeam = Command.define("DeleteTeam", {
+  args: { name: Schema.String },
+  messages: [Message.ChangedTeams, Message.Failed],
+  execute: ({ name }) =>
+    Api.deleteTeam(name).pipe(
+      Effect.as(
+        Message.ChangedTeams({
+          notice: `Team ${name} deleted. Requests for it are refused from now on.`,
+        }),
+      ),
+      Effect.catch(failed),
+    ),
 });
 
 const FetchUsers = Command.define("FetchUsers", {
@@ -391,14 +451,16 @@ const isAccess = Schema.is(Api.Access);
 /** What each page needs loaded when it is shown. */
 const pageCommands = (page: Page) =>
   page === "tokens" || page === "welcome"
-    ? [FetchTokens()]
+    ? [FetchTokens(), FetchTeams()]
     : page === "account"
       ? [FetchPasskeys()]
       : page === "users"
-        ? [FetchUsers()]
-        : page === "all-tokens"
-          ? [FetchAllTokens()]
-          : [FetchAudit()];
+        ? [FetchUsers(), FetchTeams()]
+        : page === "teams"
+          ? [FetchTeams()]
+          : page === "all-tokens"
+            ? [FetchAllTokens()]
+            : [FetchAudit()];
 
 const signedOutModel = (model: Model, notice: string): Model => ({
   ...model,
@@ -418,14 +480,26 @@ const signedOutModel = (model: Model, notice: string): Model => ({
   passkeysLoaded: false,
   loginSent: false,
   confirmDelete: null,
+  confirmDeleteTeam: null,
+  editTeams: null,
+  teams: [],
+  teamsLoaded: false,
   welcomeSeen: false,
 });
+
+/** Ticks or unticks one name in a list. */
+const toggle = (names: ReadonlyArray<string>, name: string): ReadonlyArray<string> =>
+  names.includes(name) ? names.filter((other) => other !== name) : [...names, name];
+
+/** A ticked list as the API wants it: nothing ticked means no limit. */
+const limit = (names: ReadonlyArray<string>): ReadonlyArray<string> | null =>
+  names.length === 0 ? null : names;
 
 /** The environment variables turbo needs, for a token just created. */
 export const envBlock = (reveal: Reveal) =>
   [
     `TURBO_API=${window.location.origin}`,
-    `TURBO_TEAM=${reveal.teams?.[0] ?? "my-team"}`,
+    `TURBO_TEAM=${reveal.teams?.[0] ?? "<a team name>"}`,
     `TURBO_TOKEN=${reveal.value}`,
   ].join("\n");
 
@@ -443,12 +517,6 @@ const maybeWelcome = (model: Model): Model =>
     ? { ...model, page: "welcome", welcomeSeen: true }
     : model;
 
-/** Team names from a comma- or space-separated field. Empty means every team. */
-export const parseTeams = (text: string): ReadonlyArray<string> | null => {
-  const teams = text.split(/[\s,]+/).filter((team) => team !== "");
-  return teams.length === 0 ? null : teams;
-};
-
 export const update = (model: Model, message: Message): R =>
   Message.match<R>(message, {
     GotConfig: ({ emailEnabled }) => ({ model: { ...model, emailEnabled } }),
@@ -463,6 +531,7 @@ export const update = (model: Model, message: Message): R =>
                 : [
                     ...pageCommands(model.page),
                     FetchPasskeys(),
+                    FetchTeams(),
                     // Administrators see counts for these in the navigation.
                     ...(user.role === "admin" ? [FetchUsers(), FetchAllTokens()] : []),
                   ],
@@ -534,7 +603,34 @@ export const update = (model: Model, message: Message): R =>
     ChangedTokenName: ({ value }) => ({ model: { ...model, tokenName: value } }),
     ChangedTokenAccess: ({ value }) =>
       isAccess(value) ? { model: { ...model, tokenAccess: value } } : { model },
-    ChangedTokenTeams: ({ value }) => ({ model: { ...model, tokenTeams: value } }),
+    ToggledTokenTeam: ({ name }) => ({
+      model: { ...model, tokenTeams: toggle(model.tokenTeams, name) },
+    }),
+    GotTeams: ({ teams }) => ({ model: { ...model, teams, teamsLoaded: true } }),
+    ChangedTeamName: ({ value }) => ({ model: { ...model, teamName: value } }),
+    ChangedTeamDescription: ({ value }) => ({ model: { ...model, teamDescription: value } }),
+    SubmittedTeam: () =>
+      model.busy || model.teamName.trim() === ""
+        ? { model }
+        : {
+            model: { ...model, busy: true, error: "", notice: "" },
+            commands: [
+              CreateTeam({ name: model.teamName.trim(), description: model.teamDescription.trim() }),
+            ],
+          },
+    ChangedTeams: ({ notice }) => ({
+      model: { ...model, busy: false, notice, error: "", teamName: "", teamDescription: "" },
+      commands: [FetchTeams()],
+    }),
+    ClickedDeleteTeam: ({ name }) => ({
+      model: { ...model, confirmDeleteTeam: name, deleteConfirmText: "", error: "", notice: "" },
+    }),
+    CancelledDeleteTeam: () => ({ model: { ...model, confirmDeleteTeam: null } }),
+    // Deleting needs the team's name typed out, here as well as in the view.
+    ConfirmedDeleteTeam: ({ name }) =>
+      model.deleteConfirmText.trim() === name
+        ? { model: { ...model, confirmDeleteTeam: null }, commands: [DeleteTeam({ name })] }
+        : { model },
     ChangedTokenDays: ({ value }) => ({ model: { ...model, tokenDays: value } }),
     SubmittedToken: () =>
       model.busy || model.tokenName.trim() === ""
@@ -545,7 +641,7 @@ export const update = (model: Model, message: Message): R =>
               CreateToken({
                 name: model.tokenName.trim(),
                 access: model.tokenAccess,
-                teams: parseTeams(model.tokenTeams),
+                teams: limit(model.tokenTeams),
                 expiresInDays: model.tokenDays === "" ? null : Number(model.tokenDays),
               }),
             ],
@@ -555,7 +651,7 @@ export const update = (model: Model, message: Message): R =>
         ...model,
         busy: false,
         tokenName: "",
-        tokenTeams: "",
+        tokenTeams: [],
         reveal: {
           kind: "token",
           title: token.name,
@@ -567,7 +663,10 @@ export const update = (model: Model, message: Message): R =>
               : `Expires ${new Date(token.expiresAt).toLocaleDateString()}`,
           ].join(" · "),
           // Unlimited tokens still only work for their owner's teams.
-          teams: token.teams ?? model.me?.teams ?? null,
+          teams:
+            token.teams ??
+            model.me?.teams ??
+            (model.teams.length === 0 ? null : model.teams.map((team) => team.name)),
           emailed: false,
           copied: false,
           copiedEnv: false,
@@ -587,17 +686,28 @@ export const update = (model: Model, message: Message): R =>
     ChangedInviteName: ({ value }) => ({ model: { ...model, inviteName: value } }),
     ChangedInviteRole: ({ value }) =>
       isRole(value) ? { model: { ...model, inviteRole: value } } : { model },
-    ChangedInviteTeams: ({ value }) => ({ model: { ...model, inviteTeams: value } }),
+    ToggledInviteTeam: ({ name }) => ({
+      model: { ...model, inviteTeams: toggle(model.inviteTeams, name) },
+    }),
+    // A team that was deleted is dropped from the ticked ones: it can no longer be assigned.
     ClickedEditTeams: ({ id }) => ({
       model: {
         ...model,
-        editTeams: { id, text: (model.users.find((u) => u.id === id)?.teams ?? []).join(", ") },
+        editTeams: {
+          id,
+          selected: (model.users.find((u) => u.id === id)?.teams ?? []).filter((name) =>
+            model.teams.some((team) => team.name === name),
+          ),
+        },
       },
     }),
-    ChangedEditTeams: ({ value }) => ({
+    ToggledEditTeam: ({ name }) => ({
       model: {
         ...model,
-        editTeams: model.editTeams === null ? null : { ...model.editTeams, text: value },
+        editTeams:
+          model.editTeams === null
+            ? null
+            : { ...model.editTeams, selected: toggle(model.editTeams.selected, name) },
       },
     }),
     CancelledEditTeams: () => ({ model: { ...model, editTeams: null } }),
@@ -607,7 +717,7 @@ export const update = (model: Model, message: Message): R =>
         : {
             model: { ...model, editTeams: null },
             commands: [
-              SetTeams({ id: model.editTeams.id, teams: parseTeams(model.editTeams.text) }),
+              SetTeams({ id: model.editTeams.id, teams: limit(model.editTeams.selected) }),
             ],
           },
     SubmittedInvite: () =>
@@ -620,7 +730,7 @@ export const update = (model: Model, message: Message): R =>
                 email: model.inviteEmail.trim(),
                 name: model.inviteName.trim(),
                 role: model.inviteRole,
-                teams: parseTeams(model.inviteTeams),
+                teams: limit(model.inviteTeams),
               }),
             ],
           },
@@ -630,7 +740,7 @@ export const update = (model: Model, message: Message): R =>
         busy: false,
         inviteEmail: "",
         inviteName: "",
-        inviteTeams: "",
+        inviteTeams: [],
         notice: emailed ? `Emailed a sign-in link to ${email}.` : "",
         reveal:
           link === ""
@@ -744,13 +854,18 @@ const emptyModel: Model = {
   welcomeSeen: false,
   tokenName: "",
   tokenAccess: "read",
-  tokenTeams: "",
+  tokenTeams: [],
+  teams: [],
+  teamsLoaded: false,
+  teamName: "",
+  teamDescription: "",
+  confirmDeleteTeam: null,
   tokenDays: "90",
   users: [],
   inviteEmail: "",
   inviteName: "",
   inviteRole: "reader",
-  inviteTeams: "",
+  inviteTeams: [],
   editTeams: null,
   confirmDelete: null,
   deleteConfirmText: "",

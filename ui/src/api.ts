@@ -193,6 +193,28 @@ export const createToken = (input: {
 
 export const revokeToken = (id: string) => call("DELETE", `/api/tokens/${id}`);
 
+// ---------------------------------------------------------------- teams
+
+export const Team = Schema.Struct({
+  name: Schema.String,
+  description: Schema.String,
+  createdAt: Schema.Number,
+  /** How many users are limited to it. Administrators only. */
+  users: Schema.optional(Schema.Number),
+});
+export type Team = typeof Team.Type;
+
+/** The teams the signed-in user may use: all of them, for an administrator. */
+export const teams = call("GET", "/api/teams").pipe(
+  Effect.flatMap(decode(Schema.Struct({ teams: Schema.Array(Team) }))),
+  Effect.map((body) => body.teams),
+);
+
+export const createTeam = (input: { name: string; description: string }) =>
+  call("POST", "/api/teams", input);
+
+export const deleteTeam = (name: string) => call("DELETE", `/api/teams/${encodeURIComponent(name)}`);
+
 // ---------------------------------------------------------------- users
 
 export const users = call("GET", "/api/users").pipe(

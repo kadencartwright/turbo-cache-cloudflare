@@ -10,7 +10,7 @@ browser ─────────────────▶ everything else  
 
 - Artifacts are streamed between turbo and R2, never buffered in the Worker.
 - Every cache token belongs to a user, allows reading or writing, can be limited to teams, can expire, and can be revoked on its own.
-- Administrators can assign each user the teams they may use; their tokens then work for those teams only.
+- Teams are created by administrators and are the only names the cache serves; each user can be limited to some of them.
 - Users have one of three roles, are invited by an administrator, and can be disabled or deleted.
 - Sign-in is by passkey or magic link. There are no passwords and no self-service sign-up.
 - Turbo's artifact signatures are stored and returned, so `remoteCache.signature` works.
@@ -43,8 +43,9 @@ database: …
 Open `setupUrl`. It signs you in as the first administrator (the address in `TURBO_CACHE_ADMIN_EMAIL`). Then:
 
 1. Go to **Account** and add a passkey, so you can sign in again without the link.
-2. Go to **My tokens** and create a token for each machine or CI job.
-3. Go to **Users** to invite other people.
+2. Go to **Teams** and create a team. The cache refuses every request until one exists.
+3. Go to **My tokens** and create a token for each machine or CI job.
+4. Go to **Users** to invite other people.
 
 Keep `setupUrl` private. It is the way back in if every administrator loses their passkey, and it also restores the first administrator if they were demoted or disabled. Anyone who can read the deploy output or the stage's state can use it.
 
@@ -54,7 +55,7 @@ Keep `setupUrl` private. It is the way back in if every administrator loses thei
 
 ```sh
 export TURBO_API=https://<your-worker>.workers.dev
-export TURBO_TEAM=my-team        # any name; artifacts are kept apart per team
+export TURBO_TEAM=web            # a team created in the admin UI
 export TURBO_TOKEN=tcc_…         # a token from the admin UI
 turbo run build
 ```
@@ -89,12 +90,17 @@ and set the same `TURBO_REMOTE_CACHE_SIGNATURE_KEY` on every client that should 
 
 ### Teams
 
-A team name (`TURBO_TEAM`) separates artifacts in the bucket: builds that share a name share a cache. Teams are not created anywhere; any name works. Access to them is limited in two places:
+A team is a name builds share as `TURBO_TEAM`: builds with the same team share a cache, and teams never see each other's artifacts. The cache only serves teams an administrator has created, under **Teams** in the admin UI.
 
-- **Per user.** An administrator can assign a user a list of teams, when inviting them or later with the **Teams** button on their row. Every token of theirs then works only for those teams. A user with no list may use every team.
+- **Unknown teams are refused.** A request for a name that is not a team gets a 403, so a typo cannot quietly open a cache of its own. A fresh install has no teams and serves nothing until one is created.
+- **No `TURBO_TEAM` means the team `default`.** Create a team with that name if you want builds without a team to work.
+- **Per user.** An administrator can limit a user to some teams, when inviting them or later with the **Teams** button on their row. Every token of theirs then works only for those teams. A user with no limit may use every team.
 - **Per token.** A token can be limited to some of its owner's teams, never to more.
+- **Only existing teams can be assigned**, to users or to tokens. In the UI they are ticked from a list, not typed.
 
-Both are checked on every cache request, so changing a user's teams applies to all their existing tokens on the next request. A request for a team that is not allowed gets a 403.
+All of this is checked on every cache request, so changes apply to existing tokens on the next request.
+
+Deleting a team refuses its requests from then on. It does not erase its artifacts, which stay until they expire, and users or tokens limited to it keep its name, which now matches nothing. They are not widened to other teams. Creating a team of the same name again brings all of that back.
 
 ## Sign-in
 
@@ -181,7 +187,7 @@ Clients that do not send a preflight keep uploading through the Worker in either
 
 ## Cache protocol
 
-Everything is under `/v8/artifacts` and needs `Authorization: Bearer <token>`. `teamId` or `slug` in the query string selects the team.
+Everything is under `/v8/artifacts` and needs `Authorization: Bearer <token>`. `teamId` or `slug` in the query string selects the team, which must exist.
 
 | Request | Behaviour |
 |---|---|
@@ -220,10 +226,11 @@ The source is laid out by concern:
 | `src/worker.ts` | The Worker: routing between cache, API and UI |
 | `src/cache.ts`, `src/protocol.ts` | The cache protocol |
 | `src/auth.ts` | Passkeys, magic links and users, on Better Auth |
-| `src/tokens.ts`, `src/roles.ts`, `src/scopes.ts` | Cache tokens, what each role allows, and the teams assigned to users |
+| `src/tokens.ts`, `src/roles.ts` | Cache tokens and what each role allows |
+| `src/teams.ts`, `src/scopes.ts` | The teams the cache serves, and which of them each user may use |
 | `src/api.ts` | The admin API |
 | `src/resources.ts` | The bucket, database and setup token |
-| `migrations/` | The tokens, audit and user-teams tables |
+| `migrations/` | The tokens, audit, user-teams and teams tables |
 | `ui/` | The admin UI, a Foldkit app |
 
 ## What is verified

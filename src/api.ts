@@ -10,6 +10,7 @@
  *   GET    /api/tokens             my tokens (`?scope=all`: everyone's, administrators only)
  *   POST   /api/tokens             create a token for myself
  *   DELETE /api/tokens/:id         revoke a token (mine, or anyone's for an administrator)
+ *   GET    /api/teams              the teams I may use (all of them, for an administrator)
  *
  * Administrators only:
  *
@@ -19,6 +20,8 @@
  *   DELETE /api/users/:id          delete, revoking their tokens
  *   POST   /api/users/:id/link     a new sign-in link
  *   POST   /api/users/:id/sign-out end all their sessions
+ *   POST   /api/teams              create a team
+ *   DELETE /api/teams/:name        delete a team
  *   GET    /api/audit              what was done, newest first
  *
  * Passkeys and one's own sessions are managed through Better Auth's routes
@@ -33,6 +36,7 @@ import type { Email } from "./email.ts";
 import { fail, json } from "./http.ts";
 import { isAccess, isAdmin, isRole, roleAllows } from "./roles.ts";
 import { parseTeams, type Scopes, within } from "./scopes.ts";
+import { isTeamName, type Teams } from "./teams.ts";
 import { sha256Hex, type Tokens } from "./tokens.ts";
 
 export interface ApiDependencies {
@@ -40,6 +44,7 @@ export interface ApiDependencies {
   readonly auth: Auth;
   readonly tokens: Tokens;
   readonly scopes: Scopes;
+  readonly teams: Teams;
   readonly email: Email;
   readonly setupToken: Effect.Effect<Redacted.Redacted<string>>;
   /** Who the setup token signs in. */
@@ -71,6 +76,7 @@ export const make = ({
   auth,
   tokens,
   scopes,
+  teams: teamStore,
   email,
   setupToken,
   adminEmail,
@@ -199,6 +205,8 @@ export const make = ({
       if (teams !== null && !within(teams, allowed)) {
         return fail(403, "forbidden", `You may only use these teams: ${allowed?.join(", ")}.`);
       }
+      const missing = yield* unknownTeams(teams);
+      if (missing !== undefined) return missing;
       const days = body.expiresInDays ?? null;
       if (
         days !== null &&
@@ -234,6 +242,69 @@ export const make = ({
       return json({ ok: true });
     });
 
+  /** A 400 naming the teams in `wanted` that do not exist, if any. */
+  const unknownTeams = (wanted: ReadonlyArray<string> | null) =>
+    wanted === null
+      ? Effect.succeed(undefined)
+      : teamStore
+          .unknown(wanted)
+          .pipe(
+            Effect.map((missing) =>
+              missing.length === 0
+                ? undefined
+                : fail(
+                    400,
+                    "unknown_team",
+                    `No such team: ${missing.join(", ")}. An administrator can create it under Teams.`,
+                  ),
+            ),
+          );
+
+  /** The teams a user may use. Administrators see all, with who is limited to each. */
+  const listTeams = (user: User) =>
+    Effect.gen(function* () {
+      const all = yield* teamStore.list;
+      if (!isAdmin(user.role)) {
+        const allowed = yield* scopes.get(user.id);
+        return json({ teams: all.filter((team) => allowed === null || allowed.includes(team.name)) });
+      }
+      const assigned = yield* scopes.all;
+      return json({
+        teams: all.map((team) => ({
+          ...team,
+          users: [...assigned.values()].filter((names) => names.includes(team.name)).length,
+        })),
+      });
+    });
+
+  const createTeam = (actor: User, request: HttpServerRequest) =>
+    Effect.gen(function* () {
+      const body = yield* readBody(request);
+      const name = typeof body?.name === "string" ? body.name.trim() : "";
+      if (!isTeamName(name)) {
+        return fail(
+          400,
+          "bad_request",
+          "A team name is 1 to 64 letters, digits, hyphens or underscores.",
+        );
+      }
+      const description = typeof body?.description === "string" ? body.description.trim() : "";
+      if (description.length > 200) {
+        return fail(400, "bad_request", "A description is at most 200 characters.");
+      }
+      const created = yield* teamStore.create({ name, description, createdBy: actor.id }, Date.now());
+      if (!created) return fail(409, "conflict", `There is already a team called "${name}".`);
+      yield* audit(actor, "team.created", name);
+      return json({ ok: true }, 201);
+    });
+
+  const deleteTeam = (actor: User, name: string) =>
+    Effect.gen(function* () {
+      if (!(yield* teamStore.remove(name))) return fail(404, "not_found", "No such team.");
+      yield* audit(actor, "team.deleted", name);
+      return json({ ok: true });
+    });
+
   const listUsers = Effect.gen(function* () {
     const [users, passkeys, tokenCounts, teams] = yield* Effect.all([
       auth.list,
@@ -264,6 +335,8 @@ export const make = ({
       }
       const teams = parseTeams(body?.teams);
       if (teams === undefined) return fail(400, "bad_request", "Teams must be a list of team names.");
+      const missing = yield* unknownTeams(teams);
+      if (missing !== undefined) return missing;
       const user = yield* auth.create({ email: address, name, role });
       yield* scopes.set(user.id, teams);
       yield* audit(actor, "user.invited", user.id, {
@@ -310,6 +383,8 @@ export const make = ({
       if ("teams" in body && teams === undefined) {
         return fail(400, "bad_request", "Teams must be a list of team names.");
       }
+      const missing = yield* unknownTeams(teams ?? null);
+      if (missing !== undefined) return missing;
       const updated = yield* auth.update(id, change);
       if (change.disabled === true) yield* auth.revokeSessions(id);
       if (teams !== undefined) yield* scopes.set(id, teams);
@@ -422,6 +497,15 @@ export const make = ({
         if (second === undefined && method === "POST") return yield* createToken(user, request);
         if (second !== undefined && third === undefined && method === "DELETE") {
           return yield* revokeToken(user, second);
+        }
+      }
+
+      if (first === "teams") {
+        if (second === undefined && method === "GET") return yield* listTeams(user);
+        if (!isAdmin(user.role)) return fail(403, "forbidden", "Administrators only.");
+        if (second === undefined && method === "POST") return yield* createTeam(user, request);
+        if (second !== undefined && third === undefined && method === "DELETE") {
+          return yield* deleteTeam(user, decodeURIComponent(second));
         }
       }
 

@@ -714,3 +714,5 @@ input.mono { font-family: var(--font-mono); font-size: 13px; }
 .card-footer .field { margin: 0; }
 .user-chip .btn { margin-left: 4px; }
 .team-editor { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle); max-width: 520px; }
+.team-gone { text-decoration: line-through; opacity: 0.6; }
+.form-grid > .field[role="group"] { min-width: 0; }

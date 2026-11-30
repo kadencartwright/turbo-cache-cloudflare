@@ -7,7 +7,7 @@ import { request as httpRequest } from "node:http";
 import * as Effect from "effect/Effect";
 import { describe, expect } from "vitest";
 import * as Harness from "./harness.ts";
-import { ADMIN_EMAIL, api, call, createToken, jsonOf, payload, signIn } from "./harness.ts";
+import { ADMIN_EMAIL, api, call, createTeam, createToken, jsonOf, payload, signIn, TEAMS } from "./harness.ts";
 
 const { test, stack } = Harness.make("admin");
 
@@ -545,6 +545,122 @@ describe("teams assigned to users", () => {
         yield* api(admin, "PATCH", `/api/users/${user.id}`, { name: "Renamed" }),
       );
       expect(renamed.user.teams).toEqual(["web"]);
+    }),
+  );
+});
+
+describe("teams", () => {
+  test(
+    "serves only teams an administrator has made",
+    Effect.gen(function* () {
+      const { url, setupUrl } = yield* stack;
+      const admin = yield* Harness.setup(url, setupUrl);
+      const { secret } = yield* createToken(admin, { name: "unknown team", access: "write" });
+      const put = (team: string) => call(url, "PUT", artifact, { token: secret, team, body: payload(8) });
+
+      const refused = yield* put("brand-new");
+      expect(refused.status).toBe(403);
+      expect(yield* jsonOf(refused)).toMatchObject({
+        error: { message: expect.stringContaining('no team "brand-new"') },
+      });
+      expect(status(yield* call(url, "GET", artifact, { token: secret, team: "brand-new" }))).toBe(403);
+
+      expect(status(yield* createTeam(admin, "brand-new", "Made in a test"))).toBe(201);
+      expect(status(yield* put("brand-new"))).toBe(202);
+
+      // Deleting it closes it again, and its name can be made again later.
+      expect(status(yield* api(admin, "DELETE", "/api/teams/brand-new"))).toBe(200);
+      expect(status(yield* put("brand-new"))).toBe(403);
+      expect(status(yield* api(admin, "DELETE", "/api/teams/brand-new"))).toBe(404);
+    }),
+  );
+
+  test(
+    "refuses bad names and duplicates",
+    Effect.gen(function* () {
+      const { url, setupUrl } = yield* stack;
+      const admin = yield* Harness.setup(url, setupUrl);
+      for (const name of ["", "a/b", "has space", "x".repeat(65), ".."]) {
+        expect(status(yield* createTeam(admin, name)), name).toBe(400);
+      }
+      expect(status(yield* createTeam(admin, "web"))).toBe(409);
+      expect(status(yield* createTeam(admin, "ok-team", "d".repeat(201)))).toBe(400);
+    }),
+  );
+
+  test(
+    "only lets existing teams be assigned to users or tokens",
+    Effect.gen(function* () {
+      const { url, setupUrl } = yield* stack;
+      const admin = yield* Harness.setup(url, setupUrl);
+      const invited = yield* api(admin, "POST", "/api/users", {
+        email: "typo@example.com",
+        teams: ["web", "wbe"],
+      });
+      expect(invited.status).toBe(400);
+      expect(yield* jsonOf(invited)).toMatchObject({
+        error: { code: "unknown_team", message: expect.stringContaining("wbe") },
+      });
+      // Nobody was created by the refused invitation.
+      const { users } = yield* jsonOf<{ users: { email: string }[] }>(yield* api(admin, "GET", "/api/users"));
+      expect(users.some((u) => u.email === "typo@example.com")).toBe(false);
+
+      const user = yield* invite(admin, "validated@example.com", "writer");
+      expect(status(yield* api(admin, "PATCH", `/api/users/${user.id}`, { teams: ["nope"] }))).toBe(400);
+      expect(status(yield* api(admin, "PATCH", `/api/users/${user.id}`, { teams: ["web"] }))).toBe(200);
+      const token = yield* api(user.session, "POST", "/api/tokens", { name: "t", access: "read", teams: ["nope"] });
+      expect([400, 403]).toContain(token.status);
+      const unscoped = yield* api(admin, "POST", "/api/tokens", { name: "t", access: "read", teams: ["nope"] });
+      expect(unscoped.status).toBe(400);
+    }),
+  );
+
+  test(
+    "shows everyone the teams they may use, and administrators who is limited to each",
+    Effect.gen(function* () {
+      const { url, setupUrl } = yield* stack;
+      const admin = yield* Harness.setup(url, setupUrl);
+      const all = yield* jsonOf<{ teams: { name: string; users: number }[] }>(yield* api(admin, "GET", "/api/teams"));
+      for (const name of TEAMS) expect(all.teams.map((t) => t.name)).toContain(name);
+
+      const response = yield* api(admin, "POST", "/api/users", { email: "sees@example.com", teams: ["docs", "api"] });
+      const body = yield* jsonOf<UserBody>(response);
+      const session = yield* signIn(url, body.link!);
+      const mine = yield* jsonOf<{ teams: { name: string }[] }>(yield* api(session, "GET", "/api/teams"));
+      expect(mine.teams.map((t) => t.name)).toEqual(["api", "docs"]);
+      expect(status(yield* api(session, "POST", "/api/teams", { name: "mine" }))).toBe(403);
+      expect(status(yield* api(session, "DELETE", "/api/teams/docs"))).toBe(403);
+
+      const after = yield* jsonOf<{ teams: { name: string; users: number }[] }>(yield* api(admin, "GET", "/api/teams"));
+      const before = all.teams.find((t) => t.name === "docs")!.users;
+      expect(after.teams.find((t) => t.name === "docs")!.users).toBe(before + 1);
+    }),
+  );
+
+  test(
+    "keeps a deleted team's name on those limited to it, matching nothing",
+    Effect.gen(function* () {
+      const { url, setupUrl } = yield* stack;
+      const admin = yield* Harness.setup(url, setupUrl);
+      yield* createTeam(admin, "short-lived");
+      const response = yield* api(admin, "POST", "/api/users", {
+        email: "leftover@example.com",
+        role: "writer",
+        teams: ["short-lived"],
+      });
+      const body = yield* jsonOf<UserBody>(response);
+      const session = yield* signIn(url, body.link!);
+      const { secret } = yield* createToken(session, { name: "t", access: "write" });
+      const put = (team: string) => call(url, "PUT", artifact, { token: secret, team, body: payload(8) });
+      expect(status(yield* put("short-lived"))).toBe(202);
+
+      yield* api(admin, "DELETE", "/api/teams/short-lived");
+      // They are not widened to every team: they are left with access to none.
+      expect(status(yield* put("short-lived"))).toBe(403);
+      expect(status(yield* put("web"))).toBe(403);
+      expect(yield* jsonOf(yield* api(session, "GET", "/api/me"))).toMatchObject({
+        user: { teams: ["short-lived"] },
+      });
     }),
   );
 });

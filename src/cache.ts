@@ -15,6 +15,7 @@ import type { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { fail, HEADERS, json } from "./http.ts";
 import * as Protocol from "./protocol.ts";
+import type { Teams } from "./teams.ts";
 import type { Tokens } from "./tokens.ts";
 
 /** Seconds a presigned upload URL may be used to start an upload. */
@@ -27,9 +28,10 @@ export interface CacheDependencies {
     | Effect.Success<ReturnType<typeof Cloudflare.R2.PresignPutObject>>
     | undefined;
   readonly tokens: Tokens;
+  readonly teams: Teams;
 }
 
-export const make = ({ bucket, presignPut, tokens }: CacheDependencies) => {
+export const make = ({ bucket, presignPut, tokens, teams }: CacheDependencies) => {
   const head = (key: string) =>
     bucket
       .head(key)
@@ -77,6 +79,15 @@ export const make = ({ bucket, presignPut, tokens }: CacheDependencies) => {
 
       const team = Protocol.team(url.searchParams);
       if (team === undefined) return fail(400, "bad_request", "Invalid team.");
+      // Only teams an administrator has made are served. A token learns nothing
+      // from this that it could not already ask about.
+      if (!(yield* teams.exists(team))) {
+        return fail(
+          403,
+          "forbidden",
+          `This cache has no team "${team}". Set TURBO_TEAM to an existing team, or ask an administrator to create it.`,
+        );
+      }
       // The token's own limit and its owner's must both allow the team.
       if (token.teams !== null && !token.teams.includes(team)) {
         return fail(403, "forbidden", `This token is not valid for team "${team}".`);
