@@ -51,6 +51,8 @@ export const make = Effect.gen(function* () {
     // The Worker only lets auth requests through on its own hostname (see
     // `worker.ts`), so the request's host is the base URL.
     baseURL: { allowedHosts: ["*", "*:*"] },
+    // For the same reason, the only origin a browser may call from is the one it is calling.
+    trustedOrigins: (request) => (request === undefined ? [] : [new URL(request.url).origin]),
     emailAndPassword: { enabled: false },
     session: { expiresIn: 60 * 60 * 24 * 14, updateAge: 60 * 60 * 24 },
     plugins: [

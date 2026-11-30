@@ -7,7 +7,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -16,7 +16,9 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # Typecheck, unit tests, and the integration suites, which run the cache
-      # in local emulators and drive it with the real turbo binary. No
-      # Cloudflare account is used.
+      # The browser tests drive the admin UI in headless Chromium.
+      - run: pnpm exec playwright-core install --with-deps chromium
+      # Typecheck, build the UI, then every suite. They run the cache in local
+      # emulators and drive it with the real turbo binary and a real browser.
+      # No Cloudflare account is used.
       - run: pnpm test

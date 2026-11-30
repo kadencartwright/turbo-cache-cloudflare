@@ -166,7 +166,12 @@ describe("artifacts", () => {
       });
       expect(events.status).toBe(200);
 
-      expect((yield* call(url, "GET", "/v2/user", { token })).status).toBe(404);
+      expect((yield* call(url, "GET", "/v8/user", { token })).status).toBe(404);
+      expect((yield* call(url, "GET", "/api/nope", { token })).status).toBe(401);
+      // Anything else is the admin UI, which a cache token gets nothing from.
+      const page = yield* call(url, "GET", "/v2/user", { token });
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
       expect((yield* call(url, "GET", "/v8/artifacts/a.b", { token })).status).toBe(404);
       expect((yield* call(url, "DELETE", artifact, { token })).status).toBe(405);
     }),

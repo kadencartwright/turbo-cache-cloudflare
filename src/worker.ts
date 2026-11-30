@@ -43,7 +43,20 @@ export const AdminEmail = Config.String("TURBO_CACHE_ADMIN_EMAIL");
 const isOpenAuthPath = (path: string) =>
   path === "/magic-link/verify" ||
   path.startsWith("/passkey/") ||
-  ["/get-session", "/sign-out", "/list-sessions", "/revoke-session", "/revoke-other-sessions"].includes(path);
+  ["/get-session", "/sign-out", "/revoke-other-sessions"].includes(path);
+
+/**
+ * Sent with every page of the admin UI. Scripts, styles and requests may only
+ * come from the UI's own origin, and no other site may frame it.
+ */
+const ASSET_HEADERS = `/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  Cross-Origin-Opener-Policy: same-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+`;
 
 export default class TurboCache extends Cloudflare.Worker<TurboCache>()(
   "TurboCache",
@@ -53,6 +66,15 @@ export default class TurboCache extends Cloudflare.Worker<TurboCache>()(
       main: import.meta.url,
       compatibility: { date: "2026-10-01", flags: ["nodejs_compat"] },
       observability: { enabled: true },
+      // The admin UI, built by `pnpm build`. Paths the Worker answers itself come first.
+      assets: {
+        directory: decodeURIComponent(new URL("../ui/dist", import.meta.url).pathname),
+        headers: ASSET_HEADERS,
+        notFoundHandling: "single-page-application" as const,
+        // `/cdn-cgi/*` is where `alchemy dev` serves the local R2 endpoint that
+        // presigned uploads go to. Deployed, Cloudflare owns that path anyway.
+        runWorkerFirst: ["/api/*", "/v8/*", "/cdn-cgi/*"],
+      },
       ...(Option.isSome(domain) ? { domain: domain.value } : {}),
     };
   }),

@@ -2,6 +2,7 @@
  * The admin UI's API, under `/api`. JSON in, JSON out, authenticated by the
  * session cookie that signing in sets.
  *
+ *   GET    /api/config             what the sign-in page needs to know
  *   POST   /api/setup              first administrator signs in with the setup token
  *   POST   /api/sign-in/link       email me a sign-in link
  *   GET    /api/me                 who am I
@@ -363,6 +364,9 @@ export const make = ({ db, auth, tokens, email, setupToken, adminEmail }: ApiDep
         return fail(403, "forbidden", "Requests must come from the admin UI.");
       }
 
+      if (path === "/api/config" && method === "GET") {
+        return json({ emailEnabled: email !== undefined });
+      }
       if (path === "/api/setup" && method === "POST") return yield* setup(request);
       if (path === "/api/sign-in/link" && method === "POST") return yield* requestLink(request);
 
