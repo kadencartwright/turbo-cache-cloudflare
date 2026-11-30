@@ -9,7 +9,7 @@ import * as Api from "./api.ts";
 
 // MODEL
 
-export const Page = Schema.Literals(["tokens", "account", "users", "all-tokens", "audit"]);
+export const Page = Schema.Literals(["welcome", "tokens", "account", "users", "all-tokens", "audit"]);
 export type Page = typeof Page.Type;
 
 /** A secret or link shown once, for the person to copy. */
@@ -18,7 +18,13 @@ export const Reveal = Schema.Struct({
   title: Schema.String,
   value: Schema.String,
   note: Schema.String,
+  /** A token's team limits, to suggest a `TURBO_TEAM`. */
+  teams: Schema.NullOr(Schema.Array(Schema.String)),
+  emailed: Schema.Boolean,
   copied: Schema.Boolean,
+  copiedEnv: Schema.Boolean,
+  /** The person has ticked that they saved it. A token cannot be dismissed before. */
+  confirmed: Schema.Boolean,
 });
 export type Reveal = typeof Reveal.Type;
 
@@ -36,7 +42,11 @@ export const Model = Schema.Struct({
   loginSent: Schema.Boolean,
   // tokens
   tokens: Schema.Array(Api.Token),
+  tokensLoaded: Schema.Boolean,
   allTokens: Schema.Array(Api.Token),
+  tokenFilter: Schema.String,
+  tokenStatus: Schema.String,
+  welcomeSeen: Schema.Boolean,
   tokenName: Schema.String,
   tokenAccess: Api.Access,
   tokenTeams: Schema.String,
@@ -47,7 +57,9 @@ export const Model = Schema.Struct({
   inviteName: Schema.String,
   inviteRole: Api.Role,
   confirmDelete: Schema.NullOr(Schema.String),
+  deleteConfirmText: Schema.String,
   audit: Schema.Array(Api.AuditEvent),
+  auditFilter: Schema.String,
   // account
   nameDraft: Schema.String,
   passkeys: Schema.Array(Api.Passkey),
@@ -68,6 +80,13 @@ export const Message = defineMessageUnion({
   DismissedReveal: {},
   ClickedCopy: {},
   Copied: {},
+  ClickedCopyEnv: {},
+  CopiedEnv: {},
+  ToggledRevealConfirm: {},
+  ChangedTokenFilter: { value: Schema.String },
+  ChangedTokenStatus: { value: Schema.String },
+  ChangedAuditFilter: { value: Schema.String },
+  ChangedDeleteConfirm: { value: Schema.String },
   // sign in
   ChangedLoginEmail: { value: Schema.String },
   SubmittedLoginEmail: {},
@@ -85,7 +104,7 @@ export const Message = defineMessageUnion({
   ChangedTokenTeams: { value: Schema.String },
   ChangedTokenDays: { value: Schema.String },
   SubmittedToken: {},
-  CreatedToken: { name: Schema.String, secret: Schema.String },
+  CreatedToken: { token: Api.Token, secret: Schema.String },
   ClickedRevokeToken: { id: Schema.String },
   RevokedToken: {},
   // users
@@ -200,7 +219,7 @@ const CreateToken = Command.define("CreateToken", {
   messages: [Message.CreatedToken, Message.Failed],
   execute: (input) =>
     Api.createToken(input).pipe(
-      Effect.map(({ token, secret }) => Message.CreatedToken({ name: token.name, secret })),
+      Effect.map(({ token, secret }) => Message.CreatedToken({ token, secret })),
       Effect.catch(failed),
     ),
 });
@@ -321,11 +340,11 @@ const RemovePasskey = Command.define("RemovePasskey", {
 });
 
 const Copy = Command.define("Copy", {
-  args: { text: Schema.String },
-  messages: [Message.Copied, Message.Failed],
-  execute: ({ text }) =>
+  args: { text: Schema.String, env: Schema.Boolean },
+  messages: [Message.Copied, Message.CopiedEnv, Message.Failed],
+  execute: ({ text, env }) =>
     Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
-      Effect.as(Message.Copied()),
+      Effect.as(env ? Message.CopiedEnv() : Message.Copied()),
       Effect.catch(() =>
         Effect.succeed(Message.Failed({ error: "Could not copy. Select the text instead.", status: 0 })),
       ),
@@ -341,7 +360,7 @@ const isAccess = Schema.is(Api.Access);
 
 /** What each page needs loaded when it is shown. */
 const pageCommands = (page: Page) =>
-  page === "tokens"
+  page === "tokens" || page === "welcome"
     ? [FetchTokens()]
     : page === "account"
       ? [FetchPasskeys()]
@@ -361,13 +380,38 @@ const signedOutModel = (model: Model, notice: string): Model => ({
   busy: false,
   reveal: null,
   tokens: [],
+  tokensLoaded: false,
   allTokens: [],
   users: [],
   audit: [],
   passkeys: [],
   passkeysLoaded: false,
   loginSent: false,
+  confirmDelete: null,
+  welcomeSeen: false,
 });
+
+/** The environment variables turbo needs, for a token just created. */
+export const envBlock = (reveal: Reveal) =>
+  [
+    `TURBO_API=${window.location.origin}`,
+    `TURBO_TEAM=${reveal.teams?.[0] ?? "my-team"}`,
+    `TURBO_TOKEN=${reveal.value}`,
+  ].join("\n");
+
+/**
+ * Someone with no passkey and no token has just arrived for the first time:
+ * show them what to do first, once.
+ */
+const maybeWelcome = (model: Model): Model =>
+  model.passkeysLoaded &&
+  model.tokensLoaded &&
+  !model.welcomeSeen &&
+  model.page === "tokens" &&
+  model.passkeys.length === 0 &&
+  model.tokens.length === 0
+    ? { ...model, page: "welcome", welcomeSeen: true }
+    : model;
 
 /** Team names from a comma- or space-separated field. Empty means every team. */
 export const parseTeams = (text: string): ReadonlyArray<string> | null => {
@@ -383,7 +427,15 @@ export const update = (model: Model, message: Message): R =>
         ? { model: model.phase === "setup" ? model : { ...model, phase: "anonymous", me: null } }
         : {
             model: { ...model, phase: "ready", me: user, nameDraft: user.name, busy: false },
-            commands: model.phase === "ready" ? [] : [...pageCommands(model.page), FetchPasskeys()],
+            commands:
+              model.phase === "ready"
+                ? []
+                : [
+                    ...pageCommands(model.page),
+                    FetchPasskeys(),
+                    // Administrators see counts for these in the navigation.
+                    ...(user.role === "admin" ? [FetchUsers(), FetchAllTokens()] : []),
+                  ],
           },
     Failed: ({ error, status }) =>
       status === 401 && model.phase === "ready"
@@ -391,13 +443,40 @@ export const update = (model: Model, message: Message): R =>
         : { model: { ...model, error, notice: "", busy: false } },
     Succeeded: ({ notice }) => ({ model: { ...model, notice, error: "", busy: false } }),
     ShowedPage: ({ page }) => ({
-      model: { ...model, page, error: "", notice: "", confirmDelete: null },
+      model: { ...model, page, error: "", notice: "", confirmDelete: null, welcomeSeen: true },
       commands: pageCommands(page),
     }),
     DismissedNotice: () => ({ model: { ...model, notice: "", error: "" } }),
-    DismissedReveal: () => ({ model: { ...model, reveal: null } }),
+    // A token's secret cannot be shown again, so it only goes away once they say they have it.
+    DismissedReveal: () =>
+      model.reveal !== null && model.reveal.kind === "token" && !model.reveal.confirmed
+        ? { model }
+        : { model: { ...model, reveal: null } },
     ClickedCopy: () =>
-      model.reveal === null ? { model } : { model, commands: [Copy({ text: model.reveal.value })] },
+      model.reveal === null
+        ? { model }
+        : { model, commands: [Copy({ text: model.reveal.value, env: false })] },
+    ClickedCopyEnv: () =>
+      model.reveal === null
+        ? { model }
+        : { model, commands: [Copy({ text: envBlock(model.reveal), env: true })] },
+    CopiedEnv: () => ({
+      model: {
+        ...model,
+        reveal: model.reveal === null ? null : { ...model.reveal, copiedEnv: true },
+      },
+    }),
+    ToggledRevealConfirm: () => ({
+      model: {
+        ...model,
+        reveal:
+          model.reveal === null ? null : { ...model.reveal, confirmed: !model.reveal.confirmed },
+      },
+    }),
+    ChangedTokenFilter: ({ value }) => ({ model: { ...model, tokenFilter: value } }),
+    ChangedTokenStatus: ({ value }) => ({ model: { ...model, tokenStatus: value } }),
+    ChangedAuditFilter: ({ value }) => ({ model: { ...model, auditFilter: value } }),
+    ChangedDeleteConfirm: ({ value }) => ({ model: { ...model, deleteConfirmText: value } }),
     Copied: () => ({
       model: { ...model, reveal: model.reveal === null ? null : { ...model.reveal, copied: true } },
     }),
@@ -420,7 +499,7 @@ export const update = (model: Model, message: Message): R =>
     SignedOut: () => ({ model: signedOutModel(model, "You are signed out.") }),
     ClickedSignOutElsewhere: () => ({ model, commands: [SignOutElsewhere()] }),
 
-    GotTokens: ({ tokens }) => ({ model: { ...model, tokens } }),
+    GotTokens: ({ tokens }) => ({ model: maybeWelcome({ ...model, tokens, tokensLoaded: true }) }),
     GotAllTokens: ({ tokens }) => ({ model: { ...model, allTokens: tokens } }),
     ChangedTokenName: ({ value }) => ({ model: { ...model, tokenName: value } }),
     ChangedTokenAccess: ({ value }) =>
@@ -441,7 +520,7 @@ export const update = (model: Model, message: Message): R =>
               }),
             ],
           },
-    CreatedToken: ({ name, secret }) => ({
+    CreatedToken: ({ token, secret }) => ({
       model: {
         ...model,
         busy: false,
@@ -449,18 +528,27 @@ export const update = (model: Model, message: Message): R =>
         tokenTeams: "",
         reveal: {
           kind: "token",
-          title: `Token “${name}”`,
+          title: token.name,
           value: secret,
-          note: "Copy it now. It is not stored and cannot be shown again.",
+          note: [
+            token.access === "write" ? "Read & write" : "Read only",
+            token.expiresAt === null
+              ? "Never expires"
+              : `Expires ${new Date(token.expiresAt).toLocaleDateString()}`,
+          ].join(" · "),
+          teams: token.teams,
+          emailed: false,
           copied: false,
+          copiedEnv: false,
+          confirmed: false,
         },
       },
-      commands: [FetchTokens()],
+      commands: [FetchTokens(), ...(model.me?.role === "admin" ? [FetchAllTokens()] : [])],
     }),
     ClickedRevokeToken: ({ id }) => ({ model, commands: [RevokeToken({ id })] }),
     RevokedToken: () => ({
       model: { ...model, notice: "Token revoked. It stopped working immediately.", error: "" },
-      commands: [FetchTokens(), ...(model.page === "all-tokens" ? [FetchAllTokens()] : [])],
+      commands: [FetchTokens(), ...(model.me?.role === "admin" ? [FetchAllTokens()] : [])],
     }),
 
     GotUsers: ({ users }) => ({ model: { ...model, users } }),
@@ -493,12 +581,16 @@ export const update = (model: Model, message: Message): R =>
             ? null
             : {
                 kind: "link",
-                title: `Sign-in link for ${email}`,
+                title: email,
                 value: link,
                 note: emailed
-                  ? "It was also emailed to them. It works once and expires in an hour."
+                  ? "It was also emailed to them. You can send it yourself as well. It works once and expires in an hour."
                   : "Send it to them yourself. It works once and expires in an hour.",
+                teams: null,
+                emailed,
                 copied: false,
+                copiedEnv: false,
+                confirmed: true,
               },
       },
       commands: [FetchUsers()],
@@ -527,15 +619,18 @@ export const update = (model: Model, message: Message): R =>
     }),
     ClickedNewLink: ({ id, email }) => ({ model, commands: [NewLink({ id, email })] }),
     ClickedSignOutUser: ({ id }) => ({ model, commands: [SignOutUser({ id })] }),
-    ClickedDeleteUser: ({ id }) => ({ model: { ...model, confirmDelete: id } }),
-    CancelledDeleteUser: () => ({ model: { ...model, confirmDelete: null } }),
-    ConfirmedDeleteUser: ({ id }) => ({
-      model: { ...model, confirmDelete: null },
-      commands: [DeleteUser({ id })],
+    ClickedDeleteUser: ({ id }) => ({
+      model: { ...model, confirmDelete: id, deleteConfirmText: "", error: "", notice: "" },
     }),
+    CancelledDeleteUser: () => ({ model: { ...model, confirmDelete: null } }),
+    // Deleting needs the user's email typed out, here as well as in the view.
+    ConfirmedDeleteUser: ({ id }) =>
+      model.users.find((user) => user.id === id)?.email === model.deleteConfirmText.trim()
+        ? { model: { ...model, confirmDelete: null }, commands: [DeleteUser({ id })] }
+        : { model },
     ChangedUsers: ({ notice }) => ({
       model: { ...model, notice, error: "" },
-      commands: [FetchUsers()],
+      commands: [FetchUsers(), FetchAllTokens()],
     }),
     GotAudit: ({ events }) => ({ model: { ...model, audit: events } }),
 
@@ -544,7 +639,9 @@ export const update = (model: Model, message: Message): R =>
       model.nameDraft.trim() === ""
         ? { model }
         : { model, commands: [Rename({ name: model.nameDraft.trim() })] },
-    GotPasskeys: ({ passkeys }) => ({ model: { ...model, passkeys, passkeysLoaded: true } }),
+    GotPasskeys: ({ passkeys }) => ({
+      model: maybeWelcome({ ...model, passkeys, passkeysLoaded: true }),
+    }),
     ChangedPasskeyName: ({ value }) => ({ model: { ...model, passkeyName: value } }),
     SubmittedPasskey: () =>
       model.busy
@@ -583,7 +680,11 @@ const emptyModel: Model = {
   loginEmail: "",
   loginSent: false,
   tokens: [],
+  tokensLoaded: false,
   allTokens: [],
+  tokenFilter: "",
+  tokenStatus: "all",
+  welcomeSeen: false,
   tokenName: "",
   tokenAccess: "read",
   tokenTeams: "",
@@ -593,7 +694,9 @@ const emptyModel: Model = {
   inviteName: "",
   inviteRole: "reader",
   confirmDelete: null,
+  deleteConfirmText: "",
   audit: [],
+  auditFilter: "",
   nameDraft: "",
   passkeys: [],
   passkeysLoaded: false,
